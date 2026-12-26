@@ -408,4 +408,25 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
         do{_=try await db.record(for:a.cloudKitID);XCTFail("stale confirmed replica exposed")}catch{XCTAssertEqual(error as? CacheError,.cacheMiss)}
     }
 
+    func testBoundedWitnessRegistryKeepsAllNewBatchAndGroupResults()async throws {
+        let s=try scope(),ids=(0..<50).map{id("item-\($0)",s)},other=id("older",s),fake=GroupFixture(s)
+        for id in ids+[other]{await fake.seed(row(id,0))}
+        let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,ids+[other])
+        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        // Keep enough older issued objects alive to fill the weak registry.
+        var old:[CKRecord]=[]
+        for _ in 0..<256{old.append(try await db.record(for:other.cloudKitID))}
+        let batch=try await db.records(for:ids.map(\.cloudKitID))
+        let inputs=try ids.map{try XCTUnwrap(batch[$0.cloudKitID]?.get())}
+        for input in inputs{input["value"]=NSNumber(value:1)}
+        let accepted=try await db.saveAtomicGroup(inputs)
+        XCTAssertEqual(accepted.records.count,50)
+        for input in inputs {
+            let returned=try XCTUnwrap(accepted.records[input.recordID])
+            let originalReceipt=try await db.pendingAtomicGroup(for:input),copyReceipt=try await db.pendingAtomicGroup(for:returned)
+            XCTAssertEqual(originalReceipt,accepted.receipt);XCTAssertEqual(copyReceipt,accepted.receipt)
+        }
+        withExtendedLifetime(old){}
+    }
+
 }

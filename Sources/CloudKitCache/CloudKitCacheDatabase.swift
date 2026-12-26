@@ -181,9 +181,21 @@ public actor CloudKitCacheDatabase {
     }
 
     private func remember(_ record: CKRecord, expectation: LocalSaveExpectation?) {
-        witnesses = witnesses.filter { $0.value.object != nil }
-        if witnesses.count >= 256, let first = witnesses.keys.first { witnesses.removeValue(forKey: first) }
-        witnesses[ObjectIdentifier(record)] = Witness(record, expectation: expectation)
+        rememberBatch([(record,expectation)])
+    }
+
+    /// Install every just-issued object as a unit. A bounded group result
+    /// cannot evict one of its own witnesses while registering later members.
+    /// Previously issued, still-live witnesses are evictable as before.
+    private func rememberBatch(_ values: [(CKRecord,LocalSaveExpectation?)]) {
+        var additions:[ObjectIdentifier:Witness]=[:]
+        for (record,expectation) in values {additions[ObjectIdentifier(record)]=Witness(record,expectation:expectation)}
+        witnesses=witnesses.filter{$0.value.object != nil && additions[$0.key]==nil}
+        // Each bounded batch contains <=100 records, or <=200 original+local
+        // group values; keep the hard cap even for unexpected internal input.
+        guard additions.count<=256 else {return}
+        while witnesses.count>256-additions.count,let old=witnesses.keys.first {witnesses.removeValue(forKey:old)}
+        witnesses.merge(additions){_,new in new}
     }
 
     private func expectation(for record: CKRecord) throws -> LocalSaveExpectation {
@@ -295,23 +307,29 @@ public actor CloudKitCacheDatabase {
         if readPolicy == .remoteConfirmed, cache.hasFullBatchTransport() {
             let batch = try await cache.fullRecords(for: ids.map(RecordID.init), session: session)
             try await checkLease()
-            for (id, value) in batch.results {
-                if case .success(let record) = value {
-                    let expectation: LocalSaveExpectation? = batch.writable.contains(RecordID(id))
-                        ? record.recordChangeTag.map { .confirmed(changeTag: $0) } : nil
-                    remember(record, expectation: expectation)
-                }
+            let issued:[(CKRecord,LocalSaveExpectation?)]=batch.results.compactMap { (id,value) in
+                guard case .success(let record)=value else {return nil}
+                let expectation:LocalSaveExpectation?=batch.writable.contains(RecordID(id)) ? record.recordChangeTag.map{.confirmed(changeTag:$0)} : nil
+                return (record,expectation)
             }
+            rememberBatch(issued)
             return batch.results
         }
         var results: [CKRecord.ID: Result<CKRecord, Error>] = [:]
+        var issued:[(CKRecord,LocalSaveExpectation?)]=[]
         for id in ids {
             try Task.checkCancellation()
-            do { results[id] = .success(try await record(for: id)) }
-            catch { results[id] = .failure(error) }
+            do {
+                let value=try await record(for:id);results[id] = .success(value)
+                let witness=witnesses[ObjectIdentifier(value)]
+                // Newly produced values have not yet escaped to the caller.
+                // Preserve the exact witness before a later read can evict it.
+                issued.append((value,witness?.object === value ? witness?.expectation : nil))
+            } catch { results[id] = .failure(error) }
         }
         // Never return an earlier old-account result after a lease switch.
         try await checkLease()
+        rememberBatch(issued)
         return results
     }
 
@@ -363,12 +381,14 @@ public actor CloudKitCacheDatabase {
         // remains scoped to that account. No blind retry is implied.
         try await checkLease()
         guard Set(receipt.revisions.keys)==distinct else {throw CacheError.corruptedStore}
+        var issued:[(CKRecord,LocalSaveExpectation?)]=[]
         for record in records {
             let id=RecordID(record.recordID)
             guard let revision=receipt.revisions[id],let copy=local[record.recordID] else {throw CacheError.corruptedStore}
             let expected=LocalSaveExpectation.pending(revision:revision)
-            remember(record,expectation:expected);remember(copy,expectation:expected)
+            issued.append((record,expected));issued.append((copy,expected))
         }
+        rememberBatch(issued)
         return .init(receipt:.init(groupID:receipt.groupID,memberRevisions:receipt.revisions,scopeKey:session.scope.storageKey,lease:session.generation),records:local)
     }
 
@@ -530,9 +550,10 @@ public actor CloudKitCacheDatabase {
     // Queries never change the confirmed replica, absence proofs, outbox or
     // persisted zone token. A cursor is the genuine native returned object.
     private func rememberReadOnly<S: Sequence>(_ results: S) where S.Element == Result<CKRecord, Error> {
-        for result in results {
-            if case .success(let record) = result { remember(record, expectation: nil) }
-        }
+        rememberBatch(results.compactMap{result in
+            if case .success(let record)=result{return (record,nil)}
+            return nil
+        })
     }
 
     public func deleteRecord(withID recordID: CKRecord.ID) async throws -> CKRecord.ID {
