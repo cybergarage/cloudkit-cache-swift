@@ -15,5 +15,7 @@ jobs:
         run: swift --version
       - name: Synthetic tests
         run: swift test
+      - name: Development probe safety tests (offline only)
+        run: swift test --package-path Tools/DevelopmentProbe
       - name: iOS build (unsigned simulator)
         run: xcodebuild -scheme cloudkit-cache-swift -configuration Release -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
