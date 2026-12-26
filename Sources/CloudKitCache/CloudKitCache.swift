@@ -1,15 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 import Foundation
 
-/// Actor-isolated, persistent read-only CloudKit snapshot cache. Mutations in
-/// this API affect only the local SQLite cache, never CloudKit.
+/// Actor-isolated CloudKit replica cache with opt-in durable local-first saves.
+/// By default no CloudKit mutation is possible; only synchronize can dispatch
+/// an explicitly enabled, locally accepted conditional save.
 public actor CloudKitCache {
     public static let maximumBatch = 100
     public static let maximumPages = 10
+    public static let maximumPendingRecords = 100
+    public static let maximumSendAttempts = 3
     private let store: SQLiteStore
     private let backend: any CloudRecordBackend
     private let clock: @Sendable () -> Date
     private let maxAge: TimeInterval
+    private let writeMode: LocalWriteMode
+    private var absenceProofs = Set<RecordID>()
+    // An old worker retains its lock until its suspended call exits, even
+    // after scope revocation. New account writes may queue locally meanwhile.
+    private var syncWorker: UUID?
+    private var automaticSession: CacheSession?
+    private var automaticTask: Task<Void, Never>?
+    private var automaticTaskID: UUID?
+    private var automaticNeedsKick = false
     private var generation = UUID()
     private var active: CacheSession?
     private var refreshing: UUID?
@@ -18,10 +30,12 @@ public actor CloudKitCache {
     private var revision: UInt64 = 0
 
     public init(fileURL: URL, backend: any CloudRecordBackend, maxAge: TimeInterval = 300,
+                writeMode: LocalWriteMode = .disabled,
                 clock: @escaping @Sendable () -> Date = { .now }) throws {
         guard maxAge.isFinite, maxAge >= 0 else { throw CacheError.invalidRecord }
+        if writeMode == .enabled, !(backend is any CloudWriteBackend) { throw CacheError.writesDisabled }
         self.store = try SQLiteStore(url: fileURL)
-        self.backend = backend; self.maxAge = maxAge; self.clock = clock
+        self.backend = backend; self.maxAge = maxAge; self.clock = clock; self.writeMode = writeMode
     }
 
     /// Invalidates any previous lease before asynchronously verifying identity.
@@ -46,6 +60,12 @@ public actor CloudKitCache {
         active = nil
         refreshing = nil
         knownStale.removeAll()
+        absenceProofs.removeAll()
+        automaticSession = nil
+        automaticTask?.cancel()
+        automaticTask = nil
+        automaticTaskID = nil
+        automaticNeedsKick = false
         observers.values.forEach { $0.finish() }
         observers.removeAll()
         revision = 0
@@ -102,7 +122,7 @@ public actor CloudKitCache {
     public func applyCommittedChanges(saved: [ConfirmedRecord], deleted: [RecordID],
                                       session: CacheSession) throws {
         try verify(session)
-        guard refreshing == nil else { throw CacheError.refreshInProgress }
+        guard refreshing == nil, syncWorker == nil else { throw CacheError.refreshInProgress }
         try apply(saved: saved, deleted: deleted, session: session)
         if !saved.isEmpty || !deleted.isEmpty { publish(.recordsChanged, session: session) }
     }
@@ -113,6 +133,7 @@ public actor CloudKitCache {
         guard now.timeIntervalSince1970.isFinite else { throw CacheError.invalidRecord }
         try store.apply(scope: session.scope, saved: saved.map(\.snapshot), deleted: deleted, verifiedAt: now)
         knownStale.subtract(identifiers)
+        absenceProofs.subtract(identifiers)
     }
 
     private func validateBatch(saved: [ConfirmedRecord], deleted: [RecordID],
@@ -182,8 +203,9 @@ public actor CloudKitCache {
     /// format change or an invalid persisted token archive.
     public func requestFullReconciliation(session: CacheSession) throws {
         try verify(session)
-        guard refreshing == nil else { throw CacheError.refreshInProgress }
+        guard refreshing == nil, syncWorker == nil else { throw CacheError.refreshInProgress }
         let delta = try deltaBackend()
+        absenceProofs.removeAll()
         try store.restartZone(scope: session.scope, format: delta.zoneTokenFormat, expected: nil, unavailable: false)
         publish(.statusChanged, session: session)
     }
@@ -194,7 +216,14 @@ public actor CloudKitCache {
     /// Do not automatically retry a failed page or token expiration.
     public func refreshZone(session: CacheSession, maxPages: Int = 4,
                             pageLimit: Int = maximumBatch) async throws -> ZoneRefreshResult {
+        guard syncWorker == nil else { throw CacheError.refreshInProgress }
+        return try await performZoneRefresh(session: session, maxPages: maxPages, pageLimit: pageLimit)
+    }
+
+    private func performZoneRefresh(session: CacheSession, maxPages: Int,
+                                    pageLimit: Int) async throws -> ZoneRefreshResult {
         try verify(session)
+        absenceProofs.removeAll()
         guard (1...Self.maximumPages).contains(maxPages), (1...Self.maximumBatch).contains(pageLimit) else { throw CacheError.limitExceeded }
         guard refreshing == nil else { throw CacheError.refreshInProgress }
         let delta = try deltaBackend()
@@ -249,7 +278,8 @@ public actor CloudKitCache {
     /// Failed fetches do not overwrite cached snapshots. No blind retries.
     public func refresh(id: RecordID, session: CacheSession) async throws -> RefreshResult {
         try verify(session); try id.validate(in: session.scope)
-        guard refreshing == nil else { throw CacheError.refreshInProgress }
+        guard refreshing == nil, syncWorker == nil else { throw CacheError.refreshInProgress }
+        absenceProofs.remove(id)
         let attempt = UUID()
         refreshing = attempt
         defer { if refreshing == attempt { refreshing = nil } }
@@ -275,6 +305,10 @@ public actor CloudKitCache {
         case .confirmedMissing(let missing):
             guard missing == id else { throw CacheError.invalidRecord }
             try apply(saved: [], deleted: [id], session: session)
+            // Only an exact-ID confirmed absence in the current verified
+            // session can authorize a later locally queued creation.
+            if absenceProofs.count >= Self.maximumPendingRecords { _ = absenceProofs.popFirst() }
+            absenceProofs.insert(id)
             publish(.recordsChanged, session: session)
             return .confirmedMissing
         }
@@ -287,4 +321,288 @@ public actor CloudKitCache {
         deactivate()
         try store.invalidate(scope: session.scope)
     }
+
+    // MARK: Opt-in local-first write facade core
+
+    private func writeBackend() throws -> any CloudWriteBackend {
+        guard writeMode == .enabled, let writer = backend as? any CloudWriteBackend else { throw CacheError.writesDisabled }
+        return writer
+    }
+
+    /// Effective local record; queued/conflicted absolute values overlay any
+    /// server replica. Existing cachedRecord remains confirmed-replica-only.
+    public func record(id: RecordID, session: CacheSession) throws -> LocalRecord {
+        try verify(session); try id.validate(in: session.scope)
+        if let entry = try store.pending(scope: session.scope, id: id) { return .pending(entry.projection) }
+        return .confirmed(try cachedRecord(id: id, session: session))
+    }
+
+    public func records(ofType type: String, after recordName: String? = nil,
+                        limit: Int = maximumBatch, session: CacheSession) throws -> [LocalRecord] {
+        try verify(session)
+        guard validIdentifier(type), recordName.map(validIdentifier) ?? true else { throw CacheError.invalidIdentifier }
+        guard (1...Self.maximumBatch).contains(limit) else { throw CacheError.limitExceeded }
+        return try store.effectiveIDs(scope: session.scope, type: type, after: recordName, limit: limit)
+            .map { try record(id: $0, session: session) }
+    }
+
+    public func localWriteStatus(session: CacheSession) throws -> LocalWriteStatus {
+        try verify(session)
+        let counts = try store.pendingCounts(scope: session.scope)
+        return .init(pendingRecords: counts.count, conflictedRecords: counts.conflicts, synchronizing: syncWorker != nil)
+    }
+
+    /// Local acceptance only. The immutable draft is durable and visible before
+    /// the server acknowledges it. The app must explicitly supply a complete
+    /// value and handle pending/conflict status. Existing base or exact-ID
+    /// absence is required; a cache miss alone is never creation permission.
+    public func save(_ draft: RecordDraft, completeness: RecordCompleteness,
+                     session: CacheSession) throws -> SaveReceipt {
+        try verify(session); _ = try writeBackend()
+        guard completeness == .complete else { throw CacheError.incompleteRecord }
+        try draft.validate(in: session.scope)
+        let receipt = try store.enqueue(scope: session.scope, draft: draft, confirmedAbsent: absenceProofs.contains(draft.id))
+        absenceProofs.remove(draft.id)
+        publish(.recordsChanged, session: session)
+        scheduleAutomatic(session: session)
+        return receipt
+    }
+
+    /// The application must obtain explicit user consent to discard an
+    /// unresolved local value. Never accepts a potentially in-flight head, and
+    /// the caller must identify the exact latest revision being discarded.
+    /// This is local-only; it is not a CloudKit record deletion.
+    public func discardPending(id: RecordID, expectedLatestRevision: UUID, session: CacheSession) throws {
+        try verify(session); _ = try writeBackend(); try id.validate(in: session.scope)
+        guard syncWorker == nil else { throw CacheError.refreshInProgress }
+        try store.discardPending(scope: session.scope, id: id, expectedLatest: expectedLatestRevision)
+        absenceProofs.remove(id)
+        publish(.recordsChanged, session: session)
+    }
+
+    private enum Reconciliation {
+        case acknowledge(RecordSnapshot)
+        case send(SaveBase)
+        case conflict(WriteConflict)
+    }
+
+    private func reconcile(_ head: OutboxHead, remote: BackendRecord, scope: CacheScope) throws -> Reconciliation {
+        let draft = head.mutation.draft
+        switch remote {
+        case .confirmedMissing(let id):
+            guard id == draft.id else { throw CacheError.invalidRecord }
+            switch head.base {
+            case .existing: return .conflict(.remoteDeleted)
+            case .confirmedAbsent:
+                // After an attempted creation, missing could mean it was
+                // committed and later deleted. Never create again silently.
+                return head.state == .queued ? .send(.confirmedAbsent) : .conflict(.ambiguousCreationMissing)
+            }
+        case .record(let current):
+            guard current.completeness == .complete else { throw CacheError.incompleteRecord }
+            let snapshot = current.snapshot
+            try snapshot.validate(in: scope)
+            guard snapshot.id == draft.id else { throw CacheError.invalidRecord }
+            guard sameBytes(snapshot.recordType, draft.recordType), let tag = snapshot.changeTag else {
+                return .conflict(.serverChanged)
+            }
+            switch head.base {
+            case .confirmedAbsent:
+                // A never-sent create may not claim another device's record,
+                // even if its value happens to match.
+                if head.state == .reconciling, draft.matches(snapshot) { return .acknowledge(snapshot) }
+                return .conflict(.recordAlreadyExists)
+            case .existing(let original):
+                // Observed absolute intent is fulfilled, even if an equivalent
+                // value was written by another device. Not exactly-once proof.
+                if draft.matches(snapshot) { return .acknowledge(snapshot) }
+                guard let baseTag = original.changeTag, sameBytes(baseTag, tag),
+                      RecordDraft(snapshot: original).matches(snapshot) else { return .conflict(.serverChanged) }
+                // Same tag and complete fields. Use verified current native
+                // system metadata, including migration from old v1/v2 cache rows.
+                return .send(.existing(snapshot))
+            }
+        }
+    }
+
+    private func acknowledge(_ head: OutboxHead, snapshot: RecordSnapshot, session: CacheSession) throws {
+        let draft = head.mutation.draft
+        guard draft.matches(snapshot), snapshot.changeTag != nil else { throw CacheError.invalidRecord }
+        try snapshot.validate(in: session.scope)
+        let now = clock()
+        guard now.timeIntervalSince1970.isFinite else { throw CacheError.invalidRecord }
+        try store.acknowledge(scope: session.scope, id: draft.id, revision: head.mutation.revision,
+                              snapshot: snapshot, now: now)
+        knownStale.remove(draft.id)
+        absenceProofs.remove(draft.id)
+        publish(.recordsChanged, session: session)
+    }
+
+    /// One bounded in-app coordinator owns both outbound and inbound work.
+    /// A transport failure leaves the attempted revision durable; the next
+    /// trigger reconciles by read before any conditional resend.
+    public func synchronize(session: CacheSession, maxMutations: Int = 10,
+                            maxPages: Int = 4, pageLimit: Int = maximumBatch) async throws -> LocalSyncResult {
+        try verify(session)
+        let writer = try writeBackend()
+        guard (1...Self.maximumBatch).contains(maxMutations),
+              (1...Self.maximumPages).contains(maxPages), (1...Self.maximumBatch).contains(pageLimit) else { throw CacheError.limitExceeded }
+        guard syncWorker == nil, refreshing == nil else { throw CacheError.refreshInProgress }
+        let attempt = UUID()
+        var allowFollowup = false
+        syncWorker = attempt
+        defer {
+            if syncWorker == attempt {
+                syncWorker = nil
+                publish(.statusChanged, session: session)
+                if let new = automaticSession, active == new, automaticNeedsKick,
+                   automaticTask == nil, new != session || allowFollowup {
+                    scheduleAutomatic(session: new)
+                }
+            }
+        }
+        publish(.statusChanged, session: session)
+        try await verifyRemotely(session)
+        var announced = 0, conflicts = 0
+        for _ in 0..<maxMutations {
+            try Task.checkCancellation()
+            try verify(session)
+            guard let entry = try store.nextPending(scope: session.scope) else { break }
+            let head = entry.head, draft = head.mutation.draft, id = draft.id, mutationID = head.mutation.revision
+            try await verifyRemotely(session)
+            let remote: BackendRecord
+            do { remote = try await writer.fetchRecord(id: id, scope: session.scope) }
+            catch {
+                try await verifyRemotely(session)
+                return .init(outcome: .deferred, acknowledged: announced, conflicts: conflicts, zone: nil)
+            }
+            try await verifyRemotely(session); try Task.checkCancellation()
+            let decision = try reconcile(head, remote: remote, scope: session.scope)
+            do {
+                switch decision {
+                case .acknowledge(let snapshot):
+                    try acknowledge(head, snapshot: snapshot, session: session)
+                    announced += 1
+                case .conflict(let reason):
+                    try store.markConflict(scope: session.scope, id: id, revision: mutationID, reason: reason)
+                    conflicts += 1
+                    publish(.recordsChanged, session: session)
+                case .send(let verifiedBase):
+                    if head.attempts >= Self.maximumSendAttempts {
+                        try store.markConflict(scope: session.scope, id: id, revision: mutationID, reason: .retryLimit)
+                        conflicts += 1
+                        publish(.recordsChanged, session: session)
+                        continue
+                    }
+                    // Persist attempted state before crossing the network.
+                    // A replaced, never-dispatched A fails this exact-head CAS.
+                    let marked = try store.markAttempt(scope: session.scope, id: id, revision: mutationID)
+                    publish(.recordsChanged, session: session)
+                    let request = RecordSaveRequest(revision: marked.revision, draft: marked.draft, base: verifiedBase)
+                    let confirmation: ConfirmedRecord
+                    do {
+                        try Task.checkCancellation()
+                        confirmation = try await writer.saveRecord(request, scope: session.scope)
+                    } catch {
+                        try await verifyRemotely(session)
+                        if let failure = error as? WriteBackendFailure {
+                            let reason: WriteConflict = failure == .conflict ? .conditionalSaveRejected : .unsupportedBase
+                            try store.markConflict(scope: session.scope, id: id, revision: mutationID, reason: reason)
+                            conflicts += 1
+                            publish(.recordsChanged, session: session)
+                            continue
+                        }
+                        // Unknown transport/ack outcome. No blind resend.
+                        return .init(outcome: .deferred, acknowledged: announced, conflicts: conflicts, zone: nil)
+                    }
+                    try await verifyRemotely(session); try Task.checkCancellation()
+                    let advanced: Bool
+                    if case .existing(let base) = request.base, let before = base.changeTag,
+                       let after = confirmation.snapshot.changeTag { advanced = !sameBytes(before, after) }
+                    else { advanced = confirmation.snapshot.changeTag != nil }
+                    guard confirmation.completeness == .complete, draft.matches(confirmation.snapshot),
+                          advanced else {
+                        // Response cannot prove exact intended value. Preserve
+                        // attempted state for read-back on the next trigger.
+                        return .init(outcome: .deferred, acknowledged: announced, conflicts: conflicts, zone: nil)
+                    }
+                    try acknowledge(head, snapshot: confirmation.snapshot, session: session)
+                    announced += 1
+                }
+            } catch CacheError.outboxChanged {
+                // A queued absolute value was superseded during a preflight.
+                // Never send that obsolete revision. Read next within budget.
+                continue
+            }
+        }
+        try await verifyRemotely(session)
+        var zone: ZoneRefreshResult?
+        if backend is any ZoneDeltaBackend {
+            // The same worker owns the read checkpoint; no dual sync engine.
+            zone = try await performZoneRefresh(session: session, maxPages: maxPages, pageLimit: pageLimit)
+        }
+        let counts = try store.pendingCounts(scope: session.scope)
+        let outcome: LocalSyncResult.Outcome
+        if counts.count > counts.conflicts || zone?.outcome == .moreComing { outcome = .morePending }
+        else if counts.conflicts > 0 { outcome = .conflicts }
+        else if let zone, zone.outcome != .complete { outcome = .deferred }
+        else { outcome = .complete }
+        allowFollowup = outcome != .deferred
+        return .init(outcome: outcome, acknowledged: announced, conflicts: conflicts, zone: zone)
+    }
+
+    /// Explicit opt-in for this verified lease only. Merely activating an
+    /// account never uploads its durable previous work. In-process save and
+    /// caller-provided foreground/reconnect/push triggers may run one bounded
+    /// synchronization pass. No polling or OS background guarantee.
+    public func setAutomaticSynchronization(_ enabled: Bool, session: CacheSession) throws {
+        try verify(session); _ = try writeBackend()
+        if enabled {
+            automaticSession = session
+            scheduleAutomatic(session: session)
+        } else {
+            automaticSession = nil
+            automaticTask?.cancel()
+            automaticTask = nil
+            automaticTaskID = nil
+            automaticNeedsKick = false
+        }
+    }
+
+    public func notifySynchronizationOpportunity(session: CacheSession) throws {
+        try verify(session); _ = try writeBackend()
+        scheduleAutomatic(session: session)
+    }
+
+    private func scheduleAutomatic(session: CacheSession) {
+        guard active == session, automaticSession == session else { return }
+        guard automaticTask == nil, syncWorker == nil, refreshing == nil else {
+            automaticNeedsKick = true
+            return
+        }
+        automaticNeedsKick = false
+        let id = UUID()
+        automaticTaskID = id
+        automaticTask = Task { [weak self] in await self?.runAutomatic(session: session, id: id) }
+    }
+
+    private func runAutomatic(session: CacheSession, id: UUID) async {
+        var followAfterProgress = false
+        if automaticTaskID == id, active == session, automaticSession == session,
+           let result = try? await synchronize(session: session) {
+            if result.outcome != .deferred, let counts = try? store.pendingCounts(scope: session.scope) {
+                // At most one follow-up for actual queued work. A zone-only
+                // pagination result never starts an unbounded automatic loop.
+                followAfterProgress = counts.count > counts.conflicts &&
+                    (result.acknowledged > 0 || automaticNeedsKick)
+            }
+        }
+        guard automaticTaskID == id else { return }
+        automaticTask = nil; automaticTaskID = nil
+        // Only follow up after demonstrated progress. Offline/error outcome
+        // waits for the next explicit/reconnect opportunity; no spin/retry loop.
+        automaticNeedsKick = false
+        if followAfterProgress { scheduleAutomatic(session: session) }
+    }
+
 }

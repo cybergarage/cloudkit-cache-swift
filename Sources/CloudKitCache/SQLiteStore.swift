@@ -44,7 +44,7 @@ final class SQLiteStore {
             }
             let version = try scalar("PRAGMA user_version")
             guard try scalar("PRAGMA application_id") == Self.applicationID,
-                  version == 1 || version == 2 else { throw CacheError.incompatibleStore }
+                  (1...3).contains(version) else { throw CacheError.incompatibleStore }
             let check = try statement("PRAGMA quick_check(1)")
             defer { sqlite3_finalize(check) }
             guard sqlite3_step(check) == SQLITE_ROW, text(check, 0) == "ok",
@@ -54,6 +54,7 @@ final class SQLiteStore {
             try execute("PRAGMA journal_mode=DELETE")
             try execute("PRAGMA synchronous=FULL")
             if version == 1 { try migrateToZoneCache() }
+            if version <= 2 { try migrateToOutbox() }
         } catch {
             sqlite3_close(opened)
             db = nil
@@ -107,7 +108,7 @@ final class SQLiteStore {
             guard count == 100, Array(header.prefix(16)) == Array("SQLite format 3\0".utf8) else { throw CacheError.corruptedStore }
             let application = header[68..<72].reduce(Int64(0)) { ($0 << 8) | Int64($1) }
             let version = header[60..<64].reduce(Int64(0)) { ($0 << 8) | Int64($1) }
-            guard application == Self.applicationID, (version == 1 || version == 2), header[18] == 1, header[19] == 1 else { throw CacheError.incompatibleStore }
+            guard application == Self.applicationID, (1...3).contains(version), header[18] == 1, header[19] == 1 else { throw CacheError.incompatibleStore }
         } else {
             let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, mode_t(0o600))
             guard fd >= 0 else { throw CacheError.insecureFile }
@@ -217,7 +218,7 @@ final class SQLiteStore {
             // Another process may already have migrated the file while this
             // connection was waiting for its write lock.
             let version = try scalar("PRAGMA user_version")
-            if version == 2 { return }
+            if version == 2 || version == 3 { return }
             guard version == 1 else { throw CacheError.incompatibleStore }
             try execute("""
                 CREATE TABLE zone_sync(
@@ -277,14 +278,17 @@ final class SQLiteStore {
     func apply(scope: CacheScope, saved: [RecordSnapshot], deleted: [RecordID], verifiedAt: Date) throws {
         try transaction {
             try applyRows(table: .records, scope: scope, saved: saved, deleted: deleted, verifiedAt: verifiedAt)
-            if !saved.isEmpty || !deleted.isEmpty, let state = try checkpoint(scope: scope) {
-                // A direct authoritative read/save result can be newer than
-                // the last zone token. Do not replay older delta pages over
-                // this value: restart a full reconciliation instead.
-                try clearRows(table: .staging, scope: scope)
-                try writeCheckpoint(scope: scope, .init(format: state.format, token: nil, mode: .rebuilding,
-                    dirty: true, unavailable: false, lastComplete: state.lastComplete, version: UUID()))
-            }
+            if !saved.isEmpty || !deleted.isEmpty { try resetCheckpointAfterDirectChange(scope: scope) }
+        }
+    }
+
+    private func resetCheckpointAfterDirectChange(scope: CacheScope) throws {
+        if let state = try checkpoint(scope: scope) {
+            // A direct authoritative result may be newer than the last zone
+            // token. Do not replay a stale delta over that record.
+            try clearRows(table: .staging, scope: scope)
+            try writeCheckpoint(scope: scope, .init(format: state.format, token: nil, mode: .rebuilding,
+                dirty: true, unavailable: false, lastComplete: state.lastComplete, version: UUID()))
         }
     }
 
@@ -407,7 +411,237 @@ final class SQLiteStore {
         return next
     }
 
+    private static let maximumOutboxRecordBytes = 4_194_304
+    private static let maximumOutboxScopeBytes = 67_108_864
+
+    /// The outbox stores user data, unlike the disposable replica and staging.
+    /// Its normalized head/tail payload is itself the immediate projection.
+    private func migrateToOutbox() throws {
+        try transaction {
+            let version = try scalar("PRAGMA user_version")
+            if version == 3 { return }
+            guard version == 2 else { throw CacheError.incompatibleStore }
+            try execute("""
+                CREATE TABLE pending_writes(
+                  scope TEXT NOT NULL, record_name TEXT NOT NULL, record_type TEXT NOT NULL,
+                  head_state INTEGER NOT NULL, payload BLOB NOT NULL,
+                  PRIMARY KEY(scope, record_name)
+                ) WITHOUT ROWID
+                """)
+            try execute("CREATE INDEX pending_by_type ON pending_writes(scope,record_type,record_name)")
+            try execute("CREATE INDEX pending_by_state ON pending_writes(scope,head_state,record_name)")
+            try execute("PRAGMA user_version=3")
+        }
+    }
+
+    private func decodeOutbox(_ s: OpaquePointer, scope: CacheScope) throws -> OutboxEntry {
+        guard let name = text(s, 0), let type = text(s, 1),
+              sqlite3_column_type(s, 2) == SQLITE_INTEGER, sqlite3_column_type(s, 3) == SQLITE_BLOB else {
+            throw CacheError.corruptedStore
+        }
+        let code = sqlite3_column_int(s, 2)
+        let count = Int(sqlite3_column_bytes(s, 3))
+        guard count > 0, count <= Self.maximumOutboxRecordBytes,
+              let bytes = sqlite3_column_blob(s, 3) else { throw CacheError.corruptedStore }
+        do {
+            let entry = try decoder.decode(OutboxEntry.self, from: Data(bytes: bytes, count: count))
+            try entry.validate(in: scope)
+            guard sameBytes(entry.latest.draft.id.recordName, name), sameBytes(entry.latest.draft.recordType, type),
+                  entry.stateCode == code else { throw CacheError.corruptedStore }
+            return entry
+        } catch { throw CacheError.corruptedStore }
+    }
+
+    func pending(scope: CacheScope, id: RecordID) throws -> OutboxEntry? {
+        let s = try statement("SELECT record_name,record_type,head_state,payload FROM pending_writes WHERE scope=? AND record_name=?")
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s); try bind(id.recordName, to: 2, s)
+        let rc = sqlite3_step(s)
+        if rc == SQLITE_DONE { return nil }
+        try require(rc, SQLITE_ROW)
+        let entry = try decodeOutbox(s, scope: scope)
+        try require(sqlite3_step(s), SQLITE_DONE)
+        return entry
+    }
+
+    func nextPending(scope: CacheScope) throws -> OutboxEntry? {
+        let s = try statement("""
+            SELECT record_name,record_type,head_state,payload FROM pending_writes
+            WHERE scope=? AND head_state != 2 ORDER BY record_name LIMIT 1
+            """)
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s)
+        let rc = sqlite3_step(s)
+        if rc == SQLITE_DONE { return nil }
+        try require(rc, SQLITE_ROW)
+        return try decodeOutbox(s, scope: scope)
+    }
+
+    func pendingCounts(scope: CacheScope) throws -> (count: Int, conflicts: Int) {
+        let s = try statement("SELECT count(*),coalesce(sum(CASE WHEN head_state=2 THEN 1 ELSE 0 END),0) FROM pending_writes WHERE scope=?")
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s); try require(sqlite3_step(s), SQLITE_ROW)
+        return (Int(sqlite3_column_int64(s, 0)), Int(sqlite3_column_int64(s, 1)))
+    }
+
+    private func writeOutbox(scope: CacheScope, entry: OutboxEntry) throws {
+        try entry.validate(in: scope)
+        let data = try encoder.encode(entry)
+        guard data.count <= Self.maximumOutboxRecordBytes else { throw CacheError.limitExceeded }
+        let id = entry.latest.draft.id
+        let budget = try statement("SELECT count(*),coalesce(sum(length(payload)),0) FROM pending_writes WHERE scope=? AND record_name != ?")
+        defer { sqlite3_finalize(budget) }
+        try bind(scope.storageKey, to: 1, budget); try bind(id.recordName, to: 2, budget)
+        try require(sqlite3_step(budget), SQLITE_ROW)
+        let otherCount = sqlite3_column_int64(budget, 0), otherBytes = sqlite3_column_int64(budget, 1)
+        guard otherCount < Int64(CloudKitCache.maximumPendingRecords),
+              otherBytes <= Int64(Self.maximumOutboxScopeBytes - data.count) else { throw CacheError.limitExceeded }
+        let s = try statement("""
+            INSERT INTO pending_writes(scope,record_name,record_type,head_state,payload) VALUES(?,?,?,?,?)
+            ON CONFLICT(scope,record_name) DO UPDATE SET record_type=excluded.record_type,
+            head_state=excluded.head_state,payload=excluded.payload
+            """)
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s); try bind(id.recordName, to: 2, s)
+        try bind(entry.latest.draft.recordType, to: 3, s)
+        try require(sqlite3_bind_int(s, 4, entry.stateCode))
+        try require(data.withUnsafeBytes { sqlite3_bind_blob(s, 5, $0.baseAddress, Int32(data.count), transient) })
+        try require(sqlite3_step(s), SQLITE_DONE)
+    }
+
+    private func removeOutbox(scope: CacheScope, id: RecordID) throws {
+        let s = try statement("DELETE FROM pending_writes WHERE scope=? AND record_name=?")
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s); try bind(id.recordName, to: 2, s)
+        try require(sqlite3_step(s), SQLITE_DONE)
+    }
+
+    func enqueue(scope: CacheScope, draft: RecordDraft, confirmedAbsent: Bool) throws -> SaveReceipt {
+        let mutation = PendingMutation(revision: UUID(), draft: draft)
+        // Bound the user value itself separately from the envelope/base.
+        guard try encoder.encode(draft).count <= Self.maximumPayload else { throw CacheError.limitExceeded }
+        try transaction {
+            let entry: OutboxEntry
+            if var existing = try pending(scope: scope, id: draft.id) {
+                guard sameBytes(existing.latest.draft.recordType, draft.recordType) else { throw CacheError.invalidRecord }
+                if existing.head.state == .queued {
+                    // Only a never-dispatched absolute value can be superseded.
+                    existing.head = .init(mutation: mutation, base: existing.head.base, state: .queued, attempts: 0)
+                    existing.tail = nil
+                } else {
+                    // Do not alter the head already sent (or conflicted).
+                    existing.tail = mutation
+                }
+                entry = existing
+            } else {
+                let base: SaveBase
+                if let current = try record(scope: scope, id: draft.id)?.snapshot {
+                    guard sameBytes(current.recordType, draft.recordType), current.changeTag != nil else {
+                        throw CacheError.unverifiedWriteBase
+                    }
+                    base = .existing(current)
+                } else {
+                    guard confirmedAbsent else { throw CacheError.unverifiedWriteBase }
+                    base = .confirmedAbsent
+                }
+                entry = .init(head: .init(mutation: mutation, base: base, state: .queued, attempts: 0))
+            }
+            try writeOutbox(scope: scope, entry: entry)
+        }
+        return .init(id: draft.id, revision: mutation.revision)
+    }
+
+    /// Exact head revision is checked, not the latest tail revision; B can be
+    /// committed locally while A is being fetched/sent without erasing B.
+    private func exactHead(scope: CacheScope, id: RecordID, revision: UUID) throws -> OutboxEntry {
+        guard let entry = try pending(scope: scope, id: id), entry.head.mutation.revision == revision,
+              entry.stateCode != 2 else { throw CacheError.outboxChanged }
+        return entry
+    }
+
+    func markAttempt(scope: CacheScope, id: RecordID, revision: UUID) throws -> RecordSaveRequest {
+        var request: RecordSaveRequest?
+        try transaction {
+            var entry = try exactHead(scope: scope, id: id, revision: revision)
+            guard entry.head.attempts < CloudKitCache.maximumSendAttempts else { throw CacheError.limitExceeded }
+            entry.head.state = .reconciling
+            entry.head.attempts += 1
+            try writeOutbox(scope: scope, entry: entry)
+            request = .init(revision: revision, draft: entry.head.mutation.draft, base: entry.head.base)
+        }
+        guard let request else { throw CacheError.corruptedStore }
+        return request
+    }
+
+    func markConflict(scope: CacheScope, id: RecordID, revision: UUID, reason: WriteConflict) throws {
+        try transaction {
+            var entry = try exactHead(scope: scope, id: id, revision: revision)
+            entry.head.state = .conflict(reason)
+            try writeOutbox(scope: scope, entry: entry)
+        }
+    }
+
+    func acknowledge(scope: CacheScope, id: RecordID, revision: UUID, snapshot: RecordSnapshot, now: Date) throws {
+        try transaction {
+            let entry = try exactHead(scope: scope, id: id, revision: revision)
+            guard entry.head.mutation.draft.matches(snapshot), snapshot.changeTag != nil else { throw CacheError.invalidRecord }
+            try snapshot.validate(in: scope)
+            try applyRows(table: .records, scope: scope, saved: [snapshot], deleted: [], verifiedAt: now)
+            try resetCheckpointAfterDirectChange(scope: scope)
+            if let tail = entry.tail {
+                // Rebase only the precise successor after A is confirmed.
+                // The locally accepted draft and revision of B never change.
+                let promoted = OutboxEntry(head: .init(mutation: tail, base: .existing(snapshot), state: .queued, attempts: 0))
+                try writeOutbox(scope: scope, entry: promoted)
+            } else {
+                try removeOutbox(scope: scope, id: id)
+            }
+        }
+    }
+
+    func discardPending(scope: CacheScope, id: RecordID, expectedLatest: UUID) throws {
+        try transaction {
+            guard let entry = try pending(scope: scope, id: id), entry.latest.revision == expectedLatest else {
+                throw CacheError.outboxChanged
+            }
+            // A potentially in-flight/indeterminate submission cannot be
+            // discarded until reconciled. Caller must explicitly accept loss
+            // of a never-sent or conflicted local projection.
+            guard entry.head.state != .reconciling else { throw CacheError.pendingWork }
+            try removeOutbox(scope: scope, id: id)
+            // Don't expose an older replica as authoritative after discard.
+            try applyRows(table: .records, scope: scope, saved: [], deleted: [id], verifiedAt: .distantPast)
+            try resetCheckpointAfterDirectChange(scope: scope)
+        }
+    }
+
+    func effectiveIDs(scope: CacheScope, type: String, after: String?, limit: Int) throws -> [RecordID] {
+        let s = try statement("""
+            SELECT r.record_name FROM records r WHERE r.scope=? AND r.record_type=? AND r.record_name>?
+              AND NOT EXISTS(SELECT 1 FROM pending_writes p WHERE p.scope=r.scope AND p.record_name=r.record_name)
+            UNION
+            SELECT record_name FROM pending_writes WHERE scope=? AND record_type=? AND record_name>?
+            ORDER BY record_name LIMIT ?
+            """)
+        defer { sqlite3_finalize(s) }
+        for first in [Int32(1), Int32(4)] {
+            try bind(scope.storageKey, to: first, s); try bind(type, to: first + 1, s)
+            try bind(after ?? "", to: first + 2, s)
+        }
+        try require(sqlite3_bind_int(s, 7, Int32(limit)))
+        var ids: [RecordID] = []
+        while true {
+            let result = sqlite3_step(s)
+            if result == SQLITE_DONE { return ids }
+            try require(result, SQLITE_ROW)
+            guard let name = text(s, 0), validIdentifier(name) else { throw CacheError.corruptedStore }
+            ids.append(.init(recordName: name, zoneName: scope.zoneName, zoneOwnerName: scope.zoneOwnerName))
+        }
+    }
+
     func invalidate(scope: CacheScope) throws {
+        // Pending writes are durable user data. Never erase them during a
+        // disposable replica invalidation or zone reset.
         try transaction {
             try clearRows(table: .records, scope: scope)
             try clearRows(table: .staging, scope: scope)

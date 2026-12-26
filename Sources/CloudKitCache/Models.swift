@@ -9,6 +9,7 @@ public enum CacheError: Error, Equatable, Sendable {
     case incompleteRecord, unsupportedField(String), invalidRecord, duplicateIdentifier
     case limitExceeded, refreshInProgress, insecureFile, incompatibleStore, corruptedStore
     case deltaUnsupported, invalidToken, tokenFormatMismatch, checkpointChanged, stalledPage
+    case writesDisabled, unsupportedWrite, unverifiedWriteBase, outboxChanged, pendingWork, writeConflict
     case databaseFailure(Int32)
 }
 
@@ -121,13 +122,15 @@ public struct RecordSnapshot: Codable, Equatable, Sendable {
     public let id: RecordID
     public let recordType: String
     public let changeTag: String?
+    /// Secure-coded native CKRecord system metadata, optional for read-only backends.
+    public let systemFields: Data?
     public let creationDate: Date?
     public let modificationDate: Date?
     public let fields: [String: RecordValue]
 
     public init(id: RecordID, recordType: String, changeTag: String? = nil,
-                creationDate: Date? = nil, modificationDate: Date? = nil, fields: [String: RecordValue]) {
-        self.id = id; self.recordType = recordType; self.changeTag = changeTag
+                systemFields: Data? = nil, creationDate: Date? = nil, modificationDate: Date? = nil, fields: [String: RecordValue]) {
+        self.id = id; self.recordType = recordType; self.changeTag = changeTag; self.systemFields = systemFields
         self.creationDate = creationDate; self.modificationDate = modificationDate; self.fields = fields
     }
 
@@ -158,8 +161,12 @@ public struct RecordSnapshot: Codable, Equatable, Sendable {
                 }
             } else { throw CacheError.unsupportedField(key) }
         }
+        let archiver = NSKeyedArchiver(requiringSecureCoding: true)
+        record.encodeSystemFields(with: archiver)
+        archiver.finishEncoding()
+        let systemFields = archiver.encodedData
         self.init(id: .init(record.recordID), recordType: record.recordType, changeTag: record.recordChangeTag,
-                  creationDate: record.creationDate, modificationDate: record.modificationDate, fields: fields)
+                  systemFields: systemFields, creationDate: record.creationDate, modificationDate: record.modificationDate, fields: fields)
     }
 
     func validate(in scope: CacheScope) throws {
@@ -167,6 +174,7 @@ public struct RecordSnapshot: Codable, Equatable, Sendable {
         guard validIdentifier(recordType), fields.count <= 512,
               fields.keys.allSatisfy(validIdentifier),
               changeTag.map(validIdentifier) ?? true,
+              systemFields.map({ !$0.isEmpty && $0.count <= 262_144 }) ?? true,
               creationDate?.timeIntervalSinceReferenceDate.isFinite ?? true,
               modificationDate?.timeIntervalSinceReferenceDate.isFinite ?? true else { throw CacheError.invalidRecord }
         for value in fields.values { try value.validate() }

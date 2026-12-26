@@ -1,8 +1,8 @@
 # CloudKitCache
 
-A small Swift package for a verified, persistent, **read-only CloudKit record cache** on iOS 17+ and macOS 14+. Native CloudKit, SQLite3 and Swift concurrency; no third-party runtime dependencies.
+A small Swift package for a verified, persistent CloudKit record cache with **read-only default behavior and opt-in local-first absolute saves** on iOS 17+ and macOS 14+. Native CloudKit, SQLite3 and Swift concurrency; no third-party runtime dependencies.
 
-This is an initial implementation under development, not a released version. CloudKit remains authoritative. No CloudKit schema creation, cloud mutation, background task, automatic retries, offline write queue, or app-owned data migration is performed.
+This is an initial implementation under development, not a released version. CloudKit remains authoritative. No CloudKit schema creation, hard delete, grouped/cross-zone writes, background task guarantee or app-owned data migration is performed. In opt-in write mode a durable offline outbox sends conditional single-record saves only through the in-app coordinator.
 
 ## Model
 
@@ -79,11 +79,31 @@ A nil token starts a full traversal. Pages are stored in private staging across 
 
 The bounded `AsyncStream<CacheEvent>` is a coalescible local hint: requery on **any** event with the same active lease, not just recordsChanged. It finishes when the lease is invalidated. It contains neither user record content nor raw account IDs or tokens. The library does not itself subscribe to Push, poll, or start tasks on a schedule. Consumers may supply silent Push/foreground/manual refresh triggers. See [zone delta design](docs/zone-delta.md).
 
+## Opt-in local-first single-record saves
+
+Select a CloudWriteBackend (the separate NativeCloudKitWriteBackend implements Apple conditional save) and explicitly set writeMode: .enabled on CloudKitCache. Use a durable protected app data directory, not a disposable cache directory. The default read-only adapter/API never sends writes. This initial slice accepts only **complete absolute single-record values**, not increments, hard delete, query mutation, atomic groups, rename or transfer.
+
+```swift
+// Given a write-enabled cache & a verified session with a confirmed existing
+// record (or an explicit successful exact-ID refresh proving absence):
+let draft = RecordDraft(id: id, recordType: "Example", fields: ["count": .integer(7)])
+let receipt = try await cache.save(draft, completeness: .complete, session: session)
+let effective = try await cache.record(id: id, session: session) // pending local value
+let status = try await cache.localWriteStatus(session: session)
+let result = try await cache.synchronize(session: session) // conditional remote save
+```
+
+The receipt means **local durable acceptance**, not a CloudKit acknowledgment. record(id:session:) and records(ofType:...) overlay pending/conflicted edits; existing cachedRecord/cachedRecords expose confirmed replica only. Observe events(session:) and requery effective record/status. The same coordinator owns inbound zone changes and outbound work. Optional setAutomaticSynchronization(true,session:) explicitly enables one in-app verified lease, and local saves plus caller notifySynchronizationOpportunity (after reconnect/foreground/push) trigger bounded work. Activation/sign-in alone never uploads old work; no polling or OS background delivery guarantee.
+
+Unsent absolute revisions may coalesce; an attempted A never gets overwritten by later B, which remains visible and is promoted only after A's exact confirmed/observed acknowledgment. An indeterminate response is reconciled by exact-record read before any retry. If a matching absolute server value is observed, the intent is satisfied, not proven exactly-once. A conflicting change or remote deletion is retained as an explicit conflict. An attempted new creation followed by an absent record is unresolved, never silently recreated. Explicit user-directed discardPending checks the exact latest revision and disallows an indeterminate in-flight submission. It only discards local pending work and never deletes a CloudKit record.
+
+The outbox is user data; replica invalidation, full reconciliation, token expiry and account switch never erase it. Never delete the SQLite file as a disposable cache once write mode is used. No offline queue transfer or auto-reupload when another account signs in. See [write design](docs/local-first-writes.md) for CAS, state-machine, limits and upcoming SDK-shaped facade.
+
 ## Storage and security
 
-Use a dedicated sandbox-protected, owner-only directory (0700) with a unique cache filename. The file is created with 0600 permissions, SQLite no-follow open, application ID and format version checks (v1 cache files migrate locally and atomically to v2; the old library fails closed on v2); symlink/nonregular/hardlinked files, insecure permissions and unexpected WAL files are rejected. SQLite transactions use a rollback journal and full synchronization. Corruption fails closed; this package never automatically deletes/repairs an unrelated file. Explicitly discard/rebuild a known cache file only under the application's own policy after closing all handles. The cache is not the authoritative store.
+Use a dedicated sandbox-protected, owner-only directory (0700) with a unique cache filename. The file is created with 0600 permissions, SQLite no-follow open, application ID and format version checks (v1/v2 files migrate locally and atomically to v3; the old library fails closed on v3); symlink/nonregular/hardlinked files, insecure permissions and unexpected WAL files are rejected. SQLite transactions use a rollback journal and full synchronization. Corruption fails closed; this package never automatically deletes/repairs an unrelated file. In strictly read-only installations with no queued user work, explicitly discard/rebuild a known disposable replica only under the application's own policy after closing all handles. Once write mode has been used, the file may contain durable user edits: do not treat it as a disposable cache, delete it or exclude it as disposable data. The replica itself is not the authoritative server store.
 
-Records may contain sensitive data. SQLite is **not encrypted by this package**. Use platform sandbox and file protection appropriate to the application; protect the directory and SQLite journal, exclude derived cache files from backups as appropriate, and handle sign-out/data erasure according to the application's privacy policy. The scope namespace is hashed, not a secret or encryption mechanism. This is not protection against an attacker with access as the same user or the app process.
+Records may contain sensitive data. SQLite is **not encrypted by this package**. Use platform sandbox and file protection appropriate to the application; protect the directory and SQLite journal, exclude strictly disposable derived caches from backups as appropriate; retain durable user outbox under your app data retention/backup policy, and handle sign-out/data erasure according to the application's privacy policy. The scope namespace is hashed, not a secret or encryption mechanism. This is not protection against an attacker with access as the same user or the app process.
 
 ## Verification
 

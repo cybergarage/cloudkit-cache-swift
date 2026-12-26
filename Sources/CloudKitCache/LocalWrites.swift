@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+import Foundation
+
+public enum LocalWriteMode: Sendable { case disabled, enabled }
+
+/// Complete absolute user-field value. Do not pass a desiredKeys projection.
+/// Missing fields explicitly mean absent; unsupported fields must not be dropped.
+public struct RecordDraft: Codable, Equatable, Sendable {
+    public let id: RecordID
+    public let recordType: String
+    public let fields: [String: RecordValue]
+
+    public init(id: RecordID, recordType: String, fields: [String: RecordValue]) {
+        self.id = id; self.recordType = recordType; self.fields = fields
+    }
+
+    public init(snapshot: RecordSnapshot) {
+        self.init(id: snapshot.id, recordType: snapshot.recordType, fields: snapshot.fields)
+    }
+
+    func validate(in scope: CacheScope) throws {
+        guard !recordType.lowercased().hasPrefix("cloudkit."), recordType != "Users" else {
+            throw CacheError.unsupportedWrite
+        }
+        try RecordSnapshot(id: id, recordType: recordType, fields: fields).validate(in: scope)
+    }
+
+    func matches(_ snapshot: RecordSnapshot) -> Bool {
+        guard id == snapshot.id, sameBytes(recordType, snapshot.recordType), fields.count == snapshot.fields.count else { return false }
+        for (key, value) in fields {
+            guard let pair = snapshot.fields.first(where: { sameBytes($0.key, key) }) else { return false }
+            switch (value, pair.value) {
+            case (.string(let a), .string(let b)): guard sameBytes(a,b) else { return false }
+            default: guard value == pair.value else { return false }
+            }
+        }
+        return true
+    }
+}
+
+/// Original authoritative server version (and system fields), or explicit
+/// confirmed absence. The transport must use a conditional save, not an upsert
+/// policy that overrides newer server versions.
+public enum SaveBase: Codable, Equatable, Sendable {
+    case existing(RecordSnapshot)
+    case confirmedAbsent
+}
+
+public struct RecordSaveRequest: Equatable, Sendable {
+    public let revision: UUID
+    public let draft: RecordDraft
+    public let base: SaveBase
+}
+
+/// A backend's successful result must be the complete server-confirmed record.
+/// Backend errors may be ambiguous; the cache never assumes an error proves
+/// the operation was not committed. CAS conflicts are explicit.
+public protocol CloudWriteBackend: CloudRecordBackend {
+    func saveRecord(_ request: RecordSaveRequest, scope: CacheScope) async throws -> ConfirmedRecord
+}
+
+public enum WriteBackendFailure: Error, Equatable, Sendable {
+    case conflict
+    case unsupportedBase
+}
+
+public enum WriteConflict: String, Codable, Equatable, Sendable {
+    case serverChanged
+    case remoteDeleted
+    case recordAlreadyExists
+    case ambiguousCreationMissing
+    case conditionalSaveRejected
+    case unsupportedBase
+    case unexpectedAcknowledgement
+    case retryLimit
+}
+
+public enum PendingState: Codable, Equatable, Sendable {
+    case queued
+    /// A submission may already have committed; reconcile before retrying.
+    case reconciling
+    case conflict(WriteConflict)
+}
+
+public struct PendingRecord: Equatable, Sendable {
+    public let draft: RecordDraft
+    /// Latest locally accepted revision (which may follow an in-flight head).
+    public let revision: UUID
+    public let state: PendingState
+}
+
+public enum LocalRecord: Equatable, Sendable {
+    case confirmed(CacheLookup)
+    case pending(PendingRecord)
+}
+
+public struct SaveReceipt: Equatable, Sendable {
+    public let id: RecordID
+    public let revision: UUID
+}
+
+public struct LocalWriteStatus: Equatable, Sendable {
+    public let pendingRecords: Int
+    public let conflictedRecords: Int
+    public let synchronizing: Bool
+}
+
+public struct LocalSyncResult: Equatable, Sendable {
+    public enum Outcome: Equatable, Sendable { case complete, morePending, conflicts, deferred }
+    public let outcome: Outcome
+    public let acknowledged: Int
+    public let conflicts: Int
+    public let zone: ZoneRefreshResult?
+}
+
+struct PendingMutation: Codable, Equatable {
+    let revision: UUID
+    let draft: RecordDraft
+}
+
+struct OutboxHead: Codable, Equatable {
+    let mutation: PendingMutation
+    let base: SaveBase
+    var state: PendingState
+    var attempts: Int
+}
+
+struct OutboxEntry: Codable, Equatable {
+    var head: OutboxHead
+    var tail: PendingMutation?
+    var latest: PendingMutation { tail ?? head.mutation }
+    var projection: PendingRecord { .init(draft: latest.draft, revision: latest.revision, state: head.state) }
+    var stateCode: Int32 {
+        switch head.state { case .queued: return 0; case .reconciling: return 1; case .conflict: return 2 }
+    }
+
+    func validate(in scope: CacheScope) throws {
+        try head.mutation.draft.validate(in: scope)
+        if let tail {
+            try tail.draft.validate(in: scope)
+            guard tail.revision != head.mutation.revision, tail.draft.id == head.mutation.draft.id,
+                  sameBytes(tail.draft.recordType, head.mutation.draft.recordType),
+                  head.state != .queued else { throw CacheError.corruptedStore }
+        }
+        switch head.base {
+        case .existing(let snapshot):
+            try snapshot.validate(in: scope)
+            guard snapshot.id == head.mutation.draft.id, sameBytes(snapshot.recordType, head.mutation.draft.recordType),
+                  snapshot.changeTag != nil else { throw CacheError.corruptedStore }
+        case .confirmedAbsent: break
+        }
+        guard (0...CloudKitCache.maximumSendAttempts).contains(head.attempts),
+              head.state != .queued || head.attempts == 0 else { throw CacheError.corruptedStore }
+    }
+}
