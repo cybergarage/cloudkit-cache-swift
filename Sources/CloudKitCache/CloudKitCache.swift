@@ -5,6 +5,7 @@ import Foundation
 /// this API affect only the local SQLite cache, never CloudKit.
 public actor CloudKitCache {
     public static let maximumBatch = 100
+    public static let maximumPages = 10
     private let store: SQLiteStore
     private let backend: any CloudRecordBackend
     private let clock: @Sendable () -> Date
@@ -13,6 +14,8 @@ public actor CloudKitCache {
     private var active: CacheSession?
     private var refreshing: UUID?
     private var knownStale = Set<RecordID>()
+    private var observers: [UUID: AsyncStream<CacheEvent>.Continuation] = [:]
+    private var revision: UInt64 = 0
 
     public init(fileURL: URL, backend: any CloudRecordBackend, maxAge: TimeInterval = 300,
                 clock: @escaping @Sendable () -> Date = { .now }) throws {
@@ -43,6 +46,9 @@ public actor CloudKitCache {
         active = nil
         refreshing = nil
         knownStale.removeAll()
+        observers.values.forEach { $0.finish() }
+        observers.removeAll()
+        revision = 0
     }
 
     private func verify(_ session: CacheSession) throws {
@@ -61,17 +67,23 @@ public actor CloudKitCache {
         }
     }
 
-    private func lookup(_ record: CachedRecord?) -> CacheLookup {
+    private func lookup(_ record: CachedRecord?, checkpoint: ZoneCheckpoint?) -> CacheLookup {
         guard let record else { return .miss }
-        let age = clock().timeIntervalSince(record.verifiedAt)
-        return !knownStale.contains(record.snapshot.id) && age.isFinite && age >= 0 && age <= maxAge ? .hit(record) : .stale(record)
+        // A complete delta verifies unchanged records as well. Use the
+        // durable zone completion timestamp rather than rewriting every row
+        // for a no-change refresh.
+        let verifiedAt = max(record.verifiedAt, checkpoint?.lastComplete ?? record.verifiedAt)
+        let effective = CachedRecord(snapshot: record.snapshot, verifiedAt: verifiedAt)
+        let age = clock().timeIntervalSince(verifiedAt)
+        return !(checkpoint?.requiresStaleLookup ?? false) && !knownStale.contains(record.snapshot.id) &&
+            age.isFinite && age >= 0 && age <= maxAge ? .hit(effective) : .stale(effective)
     }
 
     /// Local-only lookup. A hit is age-based and can be stale remotely; the
     /// authoritative backend is never replaced by the cache.
     public func cachedRecord(id: RecordID, session: CacheSession) throws -> CacheLookup {
         try verify(session); try id.validate(in: session.scope)
-        return lookup(try store.record(scope: session.scope, id: id))
+        return lookup(try store.record(scope: session.scope, id: id), checkpoint: try store.checkpoint(scope: session.scope))
     }
 
     /// Bounded, keyset-paged lookup within one exact type and verified scope.
@@ -81,7 +93,8 @@ public actor CloudKitCache {
         try verify(session)
         guard validIdentifier(type), recordName.map(validIdentifier) ?? true else { throw CacheError.invalidIdentifier }
         guard (1...Self.maximumBatch).contains(limit) else { throw CacheError.limitExceeded }
-        return try store.records(scope: session.scope, recordType: type, after: recordName, limit: limit).map { lookup($0) }
+        let checkpoint = try store.checkpoint(scope: session.scope)
+        return try store.records(scope: session.scope, recordType: type, after: recordName, limit: limit).map { lookup($0, checkpoint: checkpoint) }
     }
 
     /// Update/invalidate only locally after the caller's authoritative operation
@@ -91,24 +104,144 @@ public actor CloudKitCache {
         try verify(session)
         guard refreshing == nil else { throw CacheError.refreshInProgress }
         try apply(saved: saved, deleted: deleted, session: session)
+        if !saved.isEmpty || !deleted.isEmpty { publish(.recordsChanged, session: session) }
     }
 
     private func apply(saved: [ConfirmedRecord], deleted: [RecordID], session: CacheSession) throws {
-        guard saved.count <= Self.maximumBatch, deleted.count <= Self.maximumBatch - saved.count else { throw CacheError.limitExceeded }
-        var identifiers = Set<RecordID>()
-        for record in saved {
-            guard record.completeness == .complete else { throw CacheError.incompleteRecord }
-            try record.snapshot.validate(in: session.scope)
-            guard identifiers.insert(record.snapshot.id).inserted else { throw CacheError.duplicateIdentifier }
-        }
-        for id in deleted {
-            try id.validate(in: session.scope)
-            guard identifiers.insert(id).inserted else { throw CacheError.duplicateIdentifier }
-        }
+        let identifiers = try validateBatch(saved: saved, deleted: deleted, scope: session.scope, limit: Self.maximumBatch)
         let now = clock()
         guard now.timeIntervalSince1970.isFinite else { throw CacheError.invalidRecord }
         try store.apply(scope: session.scope, saved: saved.map(\.snapshot), deleted: deleted, verifiedAt: now)
         knownStale.subtract(identifiers)
+    }
+
+    private func validateBatch(saved: [ConfirmedRecord], deleted: [RecordID],
+                               scope: CacheScope, limit: Int) throws -> Set<RecordID> {
+        guard saved.count <= limit, deleted.count <= limit - saved.count else { throw CacheError.limitExceeded }
+        var identifiers = Set<RecordID>()
+        for record in saved {
+            guard record.completeness == .complete else { throw CacheError.incompleteRecord }
+            try record.snapshot.validate(in: scope)
+            guard identifiers.insert(record.snapshot.id).inserted else { throw CacheError.duplicateIdentifier }
+        }
+        for id in deleted {
+            try id.validate(in: scope)
+            guard identifiers.insert(id).inserted else { throw CacheError.duplicateIdentifier }
+        }
+        return identifiers
+    }
+
+    private func syncStatus(_ state: ZoneCheckpoint?) -> ZoneSyncStatus {
+        guard let state else { return .notSynced }
+        if state.unavailable { return .unavailable(lastCompleteAt: state.lastComplete) }
+        if state.mode == .rebuilding { return .rebuilding(lastCompleteAt: state.lastComplete) }
+        if state.dirty { return .incomplete(lastCompleteAt: state.lastComplete) }
+        guard let date = state.lastComplete else { return .stale(lastCompleteAt: nil) }
+        let age = clock().timeIntervalSince(date)
+        return age.isFinite && age >= 0 && age <= maxAge ? .current(lastCompleteAt: date) : .stale(lastCompleteAt: date)
+    }
+
+    /// Local state only. Current means the last zone traversal finished within
+    /// maxAge, not that no remote device has changed a record since.
+    public func zoneSyncStatus(session: CacheSession) throws -> ZoneSyncStatus {
+        try verify(session)
+        return syncStatus(try store.checkpoint(scope: session.scope))
+    }
+
+    /// Coalescible local change hints, not remote notifications. An old account
+    /// stream finishes on deactivation/invalidation; requery only with a valid lease.
+    public func events(session: CacheSession) throws -> AsyncStream<CacheEvent> {
+        try verify(session)
+        let status = try zoneSyncStatus(session: session)
+        let id = UUID()
+        let (stream, continuation) = AsyncStream<CacheEvent>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.onTermination = { [weak self] _ in Task { await self?.removeObserver(id) } }
+        observers[id] = continuation
+        continuation.yield(.init(reason: .initial, status: status, revision: revision))
+        return stream
+    }
+
+    private func removeObserver(_ id: UUID) { observers.removeValue(forKey: id) }
+
+    private func publish(_ reason: CacheEvent.Reason, session: CacheSession) {
+        guard active == session else { return }
+        revision &+= 1
+        let status = (try? zoneSyncStatus(session: session)) ?? .stale(lastCompleteAt: nil)
+        let event = CacheEvent(reason: reason, status: status, revision: revision)
+        for continuation in observers.values { continuation.yield(event) }
+    }
+
+    private func deltaBackend() throws -> any ZoneDeltaBackend {
+        guard let delta = backend as? any ZoneDeltaBackend else { throw CacheError.deltaUnsupported }
+        guard validIdentifier(delta.zoneTokenFormat) else { throw CacheError.invalidToken }
+        return delta
+    }
+
+    /// Explicitly restart full reconciliation without erasing the previous
+    /// published records. This is also the escape hatch for a backend token
+    /// format change or an invalid persisted token archive.
+    public func requestFullReconciliation(session: CacheSession) throws {
+        try verify(session)
+        guard refreshing == nil else { throw CacheError.refreshInProgress }
+        let delta = try deltaBackend()
+        try store.restartZone(scope: session.scope, format: delta.zoneTokenFormat, expected: nil, unavailable: false)
+        publish(.statusChanged, session: session)
+    }
+
+    /// Read at most maxPages bounded pages. A full traversal is staged across
+    /// calls/relaunches; only its final confirmed page publishes the new set.
+    /// Incremental pages and their tokens commit in one SQLite transaction.
+    /// Do not automatically retry a failed page or token expiration.
+    public func refreshZone(session: CacheSession, maxPages: Int = 4,
+                            pageLimit: Int = maximumBatch) async throws -> ZoneRefreshResult {
+        try verify(session)
+        guard (1...Self.maximumPages).contains(maxPages), (1...Self.maximumBatch).contains(pageLimit) else { throw CacheError.limitExceeded }
+        guard refreshing == nil else { throw CacheError.refreshInProgress }
+        let delta = try deltaBackend()
+        let attempt = UUID()
+        refreshing = attempt
+        defer { if refreshing == attempt { refreshing = nil } }
+        try await verifyRemotely(session)
+        var checkpoint = try store.beginZoneRefresh(scope: session.scope, format: delta.zoneTokenFormat)
+        publish(.statusChanged, session: session)
+        var pages = 0
+        while pages < maxPages {
+            try Task.checkCancellation()
+            // A scope change, signed-out account or cancellation must not
+            // apply a late response. No asynchronous step occurs during commit.
+            if pages > 0 { try await verifyRemotely(session) }
+            let page: ZoneChangePage
+            do {
+                page = try await delta.fetchZoneChanges(scope: session.scope, since: checkpoint.token, limit: pageLimit)
+            } catch {
+                try await verifyRemotely(session)
+                if let failure = error as? ZoneDeltaFailure {
+                    try store.restartZone(scope: session.scope, format: delta.zoneTokenFormat, expected: checkpoint,
+                                          unavailable: failure == .zoneUnavailable)
+                    publish(.statusChanged, session: session)
+                    return .init(outcome: failure == .tokenExpired ? .rebuildRequired : .zoneUnavailable, pagesApplied: pages)
+                }
+                // beginZoneRefresh already persisted dirty=true; token and
+                // rows are unchanged if this page failed.
+                publish(.statusChanged, session: session)
+                throw error
+            }
+            try await verifyRemotely(session)
+            try Task.checkCancellation()
+            guard sameBytes(delta.zoneTokenFormat, checkpoint.format) else { throw CacheError.tokenFormatMismatch }
+            let changed = try validateBatch(saved: page.modified, deleted: page.deleted, scope: session.scope, limit: pageLimit)
+            if page.nextToken == checkpoint.token, page.moreComing || !changed.isEmpty { throw CacheError.stalledPage }
+            let now = clock()
+            guard now.timeIntervalSince1970.isFinite else { throw CacheError.invalidRecord }
+            let rebuilding = checkpoint.mode == .rebuilding
+            checkpoint = try store.commitZonePage(scope: session.scope, expected: checkpoint, page: page, now: now)
+            pages += 1
+            if !page.moreComing { knownStale.removeAll() }
+            else if !rebuilding { knownStale.subtract(changed) }
+            publish(rebuilding && page.moreComing ? .statusChanged : .recordsChanged, session: session)
+            if !page.moreComing { return .init(outcome: .complete, pagesApplied: pages) }
+        }
+        return .init(outcome: .moreComing, pagesApplied: pages)
     }
 
     /// Refresh exactly one record. A not-found response deletes only the
@@ -128,6 +261,7 @@ public actor CloudKitCache {
             // keep using a previously verified stale snapshot.
             try await verifyRemotely(session)
             knownStale.insert(id)
+            publish(.statusChanged, session: session)
             throw error
         }
         try await verifyRemotely(session); try Task.checkCancellation()
@@ -135,11 +269,13 @@ public actor CloudKitCache {
         case .record(let record):
             guard record.snapshot.id == id else { throw CacheError.invalidRecord }
             try apply(saved: [record], deleted: [], session: session)
+            publish(.recordsChanged, session: session)
             guard let cached = try store.record(scope: session.scope, id: id) else { throw CacheError.corruptedStore }
             return .record(cached)
         case .confirmedMissing(let missing):
             guard missing == id else { throw CacheError.invalidRecord }
             try apply(saved: [], deleted: [id], session: session)
+            publish(.recordsChanged, session: session)
             return .confirmedMissing
         }
     }

@@ -7,6 +7,7 @@ import Foundation
 final class SQLiteStore {
     static let applicationID: Int64 = 0x434B4348 // CKCH
     static let maximumPayload = 1_048_576
+    static let maximumBatchBytes = 8_388_608
     private var db: OpaquePointer!
     private let encoder: JSONEncoder
     private let decoder = JSONDecoder()
@@ -41,8 +42,9 @@ final class SQLiteStore {
                     try execute("CREATE INDEX records_by_type ON records(scope,record_type,record_name)")
                 }
             }
+            let version = try scalar("PRAGMA user_version")
             guard try scalar("PRAGMA application_id") == Self.applicationID,
-                  try scalar("PRAGMA user_version") == 1 else { throw CacheError.incompatibleStore }
+                  version == 1 || version == 2 else { throw CacheError.incompatibleStore }
             let check = try statement("PRAGMA quick_check(1)")
             defer { sqlite3_finalize(check) }
             guard sqlite3_step(check) == SQLITE_ROW, text(check, 0) == "ok",
@@ -51,6 +53,7 @@ final class SQLiteStore {
             // are recovered only by SQLite after owner/regular-file validation.
             try execute("PRAGMA journal_mode=DELETE")
             try execute("PRAGMA synchronous=FULL")
+            if version == 1 { try migrateToZoneCache() }
         } catch {
             sqlite3_close(opened)
             db = nil
@@ -104,7 +107,7 @@ final class SQLiteStore {
             guard count == 100, Array(header.prefix(16)) == Array("SQLite format 3\0".utf8) else { throw CacheError.corruptedStore }
             let application = header[68..<72].reduce(Int64(0)) { ($0 << 8) | Int64($1) }
             let version = header[60..<64].reduce(Int64(0)) { ($0 << 8) | Int64($1) }
-            guard application == Self.applicationID, version == 1, header[18] == 1, header[19] == 1 else { throw CacheError.incompatibleStore }
+            guard application == Self.applicationID, (version == 1 || version == 2), header[18] == 1, header[19] == 1 else { throw CacheError.incompatibleStore }
         } else {
             let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, mode_t(0o600))
             guard fd >= 0 else { throw CacheError.insecureFile }
@@ -207,38 +210,208 @@ final class SQLiteStore {
         }
     }
 
+    private enum RowTable: String { case records, staging = "zone_staging" }
+
+    private func migrateToZoneCache() throws {
+        try transaction {
+            // Another process may already have migrated the file while this
+            // connection was waiting for its write lock.
+            let version = try scalar("PRAGMA user_version")
+            if version == 2 { return }
+            guard version == 1 else { throw CacheError.incompatibleStore }
+            try execute("""
+                CREATE TABLE zone_sync(
+                  scope TEXT PRIMARY KEY, format TEXT NOT NULL, token BLOB,
+                  mode INTEGER NOT NULL, dirty INTEGER NOT NULL, unavailable INTEGER NOT NULL,
+                  last_complete REAL, version TEXT NOT NULL
+                ) WITHOUT ROWID
+                """)
+            try execute("""
+                CREATE TABLE zone_staging(
+                  scope TEXT NOT NULL, record_name TEXT NOT NULL, record_type TEXT NOT NULL,
+                  verified_at REAL NOT NULL, payload BLOB NOT NULL,
+                  PRIMARY KEY(scope, record_name)
+                ) WITHOUT ROWID
+                """)
+            try execute("PRAGMA user_version=2")
+        }
+    }
+
+    private func applyRows(table: RowTable, scope: CacheScope, saved: [RecordSnapshot],
+                           deleted: [RecordID], verifiedAt: Date) throws {
+        let tableName = table.rawValue
+        let save = try statement("""
+            INSERT INTO \(tableName)(scope,record_name,record_type,verified_at,payload) VALUES(?,?,?,?,?)
+            ON CONFLICT(scope,record_name) DO UPDATE SET
+              record_type=excluded.record_type,verified_at=excluded.verified_at,payload=excluded.payload
+            """)
+        defer { sqlite3_finalize(save) }
+        let remove = try statement("DELETE FROM \(tableName) WHERE scope=? AND record_name=?")
+        defer { sqlite3_finalize(remove) }
+        var batchBytes = 0
+        for record in saved {
+            let payload = try encoder.encode(record)
+            guard payload.count <= Self.maximumPayload, payload.count <= Self.maximumBatchBytes - batchBytes else { throw CacheError.limitExceeded }
+            batchBytes += payload.count
+            try bind(scope.storageKey, to: 1, save)
+            try bind(record.id.recordName, to: 2, save)
+            try bind(record.recordType, to: 3, save)
+            try require(sqlite3_bind_double(save, 4, verifiedAt.timeIntervalSince1970))
+            try require(payload.withUnsafeBytes { sqlite3_bind_blob(save, 5, $0.baseAddress, Int32(payload.count), transient) })
+            try require(sqlite3_step(save), SQLITE_DONE)
+            try require(sqlite3_reset(save)); try require(sqlite3_clear_bindings(save))
+        }
+        for id in deleted {
+            try bind(scope.storageKey, to: 1, remove); try bind(id.recordName, to: 2, remove)
+            try require(sqlite3_step(remove), SQLITE_DONE)
+            try require(sqlite3_reset(remove)); try require(sqlite3_clear_bindings(remove))
+        }
+    }
+
+    private func clearRows(table: RowTable, scope: CacheScope) throws {
+        let s = try statement("DELETE FROM \(table.rawValue) WHERE scope=?")
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s); try require(sqlite3_step(s), SQLITE_DONE)
+    }
+
     func apply(scope: CacheScope, saved: [RecordSnapshot], deleted: [RecordID], verifiedAt: Date) throws {
         try transaction {
-            let save = try statement("""
-                INSERT INTO records(scope,record_name,record_type,verified_at,payload) VALUES(?,?,?,?,?)
-                ON CONFLICT(scope,record_name) DO UPDATE SET
-                  record_type=excluded.record_type,verified_at=excluded.verified_at,payload=excluded.payload
-                """)
-            defer { sqlite3_finalize(save) }
-            let remove = try statement("DELETE FROM records WHERE scope=? AND record_name=?")
-            defer { sqlite3_finalize(remove) }
-            for record in saved {
-                let payload = try encoder.encode(record)
-                guard payload.count <= Self.maximumPayload else { throw CacheError.limitExceeded }
-                try bind(scope.storageKey, to: 1, save)
-                try bind(record.id.recordName, to: 2, save)
-                try bind(record.recordType, to: 3, save)
-                try require(sqlite3_bind_double(save, 4, verifiedAt.timeIntervalSince1970))
-                try require(payload.withUnsafeBytes { sqlite3_bind_blob(save, 5, $0.baseAddress, Int32(payload.count), transient) })
-                try require(sqlite3_step(save), SQLITE_DONE)
-                try require(sqlite3_reset(save)); try require(sqlite3_clear_bindings(save))
-            }
-            for id in deleted {
-                try bind(scope.storageKey, to: 1, remove); try bind(id.recordName, to: 2, remove)
-                try require(sqlite3_step(remove), SQLITE_DONE)
-                try require(sqlite3_reset(remove)); try require(sqlite3_clear_bindings(remove))
+            try applyRows(table: .records, scope: scope, saved: saved, deleted: deleted, verifiedAt: verifiedAt)
+            if !saved.isEmpty || !deleted.isEmpty, let state = try checkpoint(scope: scope) {
+                // A direct authoritative read/save result can be newer than
+                // the last zone token. Do not replay older delta pages over
+                // this value: restart a full reconciliation instead.
+                try clearRows(table: .staging, scope: scope)
+                try writeCheckpoint(scope: scope, .init(format: state.format, token: nil, mode: .rebuilding,
+                    dirty: true, unavailable: false, lastComplete: state.lastComplete, version: UUID()))
             }
         }
     }
 
+    func checkpoint(scope: CacheScope) throws -> ZoneCheckpoint? {
+        let s = try statement("SELECT format,token,mode,dirty,unavailable,last_complete,version FROM zone_sync WHERE scope=?")
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s)
+        let rc = sqlite3_step(s)
+        if rc == SQLITE_DONE { return nil }
+        try require(rc, SQLITE_ROW)
+        guard let format = text(s, 0), validIdentifier(format),
+              sqlite3_column_type(s, 2) == SQLITE_INTEGER,
+              let mode = ZoneCheckpoint.Mode(rawValue: sqlite3_column_int64(s, 2)),
+              sqlite3_column_type(s, 3) == SQLITE_INTEGER, sqlite3_column_type(s, 4) == SQLITE_INTEGER,
+              let rawVersion = text(s, 6), let version = UUID(uuidString: rawVersion) else { throw CacheError.corruptedStore }
+        let dirtyInt = sqlite3_column_int64(s, 3), unavailableInt = sqlite3_column_int64(s, 4)
+        guard (0...1).contains(dirtyInt), (0...1).contains(unavailableInt) else { throw CacheError.corruptedStore }
+        let token: ZoneChangeToken?
+        if sqlite3_column_type(s, 1) == SQLITE_NULL { token = nil }
+        else {
+            let length = Int(sqlite3_column_bytes(s, 1))
+            guard sqlite3_column_type(s, 1) == SQLITE_BLOB, length > 0, length <= ZoneChangeToken.maximumBytes,
+                  let pointer = sqlite3_column_blob(s, 1) else { throw CacheError.corruptedStore }
+            token = try ZoneChangeToken(data: Data(bytes: pointer, count: length))
+        }
+        let lastComplete: Date?
+        if sqlite3_column_type(s, 5) == SQLITE_NULL { lastComplete = nil }
+        else {
+            guard sqlite3_column_type(s, 5) == SQLITE_FLOAT || sqlite3_column_type(s, 5) == SQLITE_INTEGER else { throw CacheError.corruptedStore }
+            let time = sqlite3_column_double(s, 5)
+            guard time.isFinite else { throw CacheError.corruptedStore }
+            lastComplete = Date(timeIntervalSince1970: time)
+        }
+        guard mode == .rebuilding || token != nil && lastComplete != nil,
+              mode != .rebuilding || dirtyInt == 1,
+              unavailableInt == 0 || mode == .rebuilding && dirtyInt == 1 && token == nil
+        else { throw CacheError.corruptedStore }
+        try require(sqlite3_step(s), SQLITE_DONE)
+        return .init(format: format, token: token, mode: mode, dirty: dirtyInt == 1,
+                     unavailable: unavailableInt == 1, lastComplete: lastComplete, version: version)
+    }
+
+    private func writeCheckpoint(scope: CacheScope, _ value: ZoneCheckpoint) throws {
+        let s = try statement("""
+            INSERT INTO zone_sync(scope,format,token,mode,dirty,unavailable,last_complete,version) VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(scope) DO UPDATE SET format=excluded.format,token=excluded.token,mode=excluded.mode,
+              dirty=excluded.dirty,unavailable=excluded.unavailable,last_complete=excluded.last_complete,version=excluded.version
+            """)
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s); try bind(value.format, to: 2, s)
+        if let token = value.token {
+            try require(token.data.withUnsafeBytes { sqlite3_bind_blob(s, 3, $0.baseAddress, Int32(token.data.count), transient) })
+        } else { try require(sqlite3_bind_null(s, 3)) }
+        try require(sqlite3_bind_int64(s, 4, value.mode.rawValue))
+        try require(sqlite3_bind_int(s, 5, value.dirty ? 1 : 0))
+        try require(sqlite3_bind_int(s, 6, value.unavailable ? 1 : 0))
+        if let date = value.lastComplete { try require(sqlite3_bind_double(s, 7, date.timeIntervalSince1970)) }
+        else { try require(sqlite3_bind_null(s, 7)) }
+        try bind(value.version.uuidString, to: 8, s); try require(sqlite3_step(s), SQLITE_DONE)
+    }
+
+    func beginZoneRefresh(scope: CacheScope, format: String) throws -> ZoneCheckpoint {
+        var next: ZoneCheckpoint?
+        try transaction {
+            let existing = try checkpoint(scope: scope)
+            if let existing, !sameBytes(existing.format, format) { throw CacheError.tokenFormatMismatch }
+            if existing == nil { try clearRows(table: .staging, scope: scope) }
+            let value = ZoneCheckpoint(format: format, token: existing?.token, mode: existing?.mode ?? .rebuilding,
+                dirty: true, unavailable: false, lastComplete: existing?.lastComplete, version: UUID())
+            try writeCheckpoint(scope: scope, value)
+            next = value
+        }
+        guard let next else { throw CacheError.corruptedStore }
+        return next
+    }
+
+    /// A fresh traversal discards only private staging and the old checkpoint,
+    /// not published records. It is safe even when the previous token expired.
+    func restartZone(scope: CacheScope, format: String, expected: ZoneCheckpoint?, unavailable: Bool) throws {
+        try transaction {
+            let existing = try checkpoint(scope: scope)
+            if let expected, existing != expected { throw CacheError.checkpointChanged }
+            try clearRows(table: .staging, scope: scope)
+            try writeCheckpoint(scope: scope, .init(format: format, token: nil, mode: .rebuilding,
+                dirty: true, unavailable: unavailable, lastComplete: existing?.lastComplete, version: UUID()))
+        }
+    }
+
+    func commitZonePage(scope: CacheScope, expected: ZoneCheckpoint, page: ZoneChangePage, now: Date) throws -> ZoneCheckpoint {
+        var next: ZoneCheckpoint?
+        try transaction {
+            guard try checkpoint(scope: scope) == expected else { throw CacheError.checkpointChanged }
+            let table: RowTable = expected.mode == .rebuilding ? .staging : .records
+            try applyRows(table: table, scope: scope, saved: page.modified.map(\.snapshot),
+                          deleted: page.deleted, verifiedAt: now)
+            if !page.moreComing {
+                if expected.mode == .rebuilding {
+                    // Only a fully successful traversal can replace the old
+                    // snapshot, including rows absent from the new inventory.
+                    try clearRows(table: .records, scope: scope)
+                    let copy = try statement("""
+                        INSERT INTO records(scope,record_name,record_type,verified_at,payload)
+                        SELECT scope,record_name,record_type,?,payload FROM zone_staging WHERE scope=?
+                        """)
+                    defer { sqlite3_finalize(copy) }
+                    try require(sqlite3_bind_double(copy, 1, now.timeIntervalSince1970))
+                    try bind(scope.storageKey, to: 2, copy); try require(sqlite3_step(copy), SQLITE_DONE)
+                    try clearRows(table: .staging, scope: scope)
+                }
+                // For incremental completion, last_complete below verifies
+                // unchanged rows without rewriting the entire inventory.
+            }
+            let value = ZoneCheckpoint(format: expected.format, token: page.nextToken,
+                mode: page.moreComing ? expected.mode : .incremental, dirty: page.moreComing,
+                unavailable: false, lastComplete: page.moreComing ? expected.lastComplete : now, version: UUID())
+            try writeCheckpoint(scope: scope, value)
+            next = value
+        }
+        guard let next else { throw CacheError.corruptedStore }
+        return next
+    }
+
     func invalidate(scope: CacheScope) throws {
         try transaction {
-            let s = try statement("DELETE FROM records WHERE scope=?")
+            try clearRows(table: .records, scope: scope)
+            try clearRows(table: .staging, scope: scope)
+            let s = try statement("DELETE FROM zone_sync WHERE scope=?")
             defer { sqlite3_finalize(s) }
             try bind(scope.storageKey, to: 1, s); try require(sqlite3_step(s), SQLITE_DONE)
         }

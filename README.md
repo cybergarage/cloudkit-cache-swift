@@ -2,16 +2,16 @@
 
 A small Swift package for a verified, persistent, **read-only CloudKit record cache** on iOS 17+ and macOS 14+. Native CloudKit, SQLite3 and Swift concurrency; no third-party runtime dependencies.
 
-This is an initial implementation under development, not a released version. CloudKit remains authoritative. No schema creation, cloud mutation, background task, automatic retries, offline write queue, or app-owned data migration is performed.
+This is an initial implementation under development, not a released version. CloudKit remains authoritative. No CloudKit schema creation, cloud mutation, background task, automatic retries, offline write queue, or app-owned data migration is performed.
 
 ## Model
 
 - A cache scope includes the exact container identifier, **signed CloudKit environment**, private database, verified account record name, custom zone name and owner. A fresh, opaque in-memory session must be obtained through the backend before reading persisted records. The cache never lists stored account namespaces. The application must not display cached records before account verification.
 - The SQLite file stores immutable record IDs, record type, change tag, creation/modification timestamps, the exact supported field values and verification timestamp. An absent field and an integer zero are different. Every local write batch is atomic.
-- A lookup returns `hit` (within an age threshold), `stale` (age exceeded or failed refresh in this verified session), or `miss` (unknown, **not** confirmed remote absence). Cached type pages are not a complete remote roster or an arbitrary query interpreter. Only a successful exact-ID refresh returning confirmed absence removes a cached row automatically.
+- A lookup returns `hit` (within an age threshold), `stale` (age exceeded, a failed refresh, or an incomplete/rebuilding/unavailable zone), or `miss` (unknown, **not** confirmed remote absence). Cached type pages are not a complete remote roster or an arbitrary query interpreter. Only a successful exact-ID refresh, an authoritative delta deletion, or the final confirmed full traversal can automatically remove a cached row.
 - Completeness is explicit. A full `CKRecord` is accepted only with caller/backend attestation of a non-projected read. Partial/unknown results and records containing unsupported fields are rejected as a whole; the previous snapshot is unchanged. Supported fields: String, Int64, finite Double, Boolean as NSNumber, Date, Data. Assets, references, locations, arrays and other types are deliberately unsupported. No silent coercion or partial record storage.
 - `NativeCloudKitReadBackend` uses read-only CloudKit account and exact-ID record APIs. `CloudRecordBackend` permits an injected backend for testing or app-specific authoritative reads. CloudKit does not expose a public environment property on the container/database; the native adapter **requires** a caller-provided verified signed-environment provider. APNs and CloudKit environments are not interchangeable.
-- Maximum 100 cache rows per local apply/query page, 512 fields and 1 MiB encoded payload per record. One refresh is in flight per cache actor; concurrent apply/refresh is explicitly rejected. Use one actor per file. Durable delta tokens, full-zone reconciliation, observation streams and more field types are future issues.
+- Maximum 100 cache rows per local apply/query page, 512 fields, 1 MiB encoded payload per record and 8 MiB encoded payload per write batch. One refresh is in flight per cache actor; concurrent apply/refresh is explicitly rejected. Use one actor per file. Zone refresh supports durable delta tokens, full-zone reconciliation and coalescible observation (see below). More field types, aggregate disk/eviction budgets and scheduling are future issues.
 
 ## Usage
 
@@ -59,11 +59,29 @@ let result = try await cache.cachedRecord(id: id, session: session)
 
 The native backend accepts a caller-supplied `CKContainer`, `CKRecordZone.ID` and verified CloudKit environment provider. The caller supplies its own signed entitlements and valid CloudKit schema; this library does not infer/create them. Verify the current account at launch before activating a cache namespace. On account-change notifications, sign-out, zone or environment change, immediately hide previous cloud content and call `await cache.deactivate()`; obtain a fresh lease only after verification. Do not persist leases or automatically re-display old data while waiting. A native backend checks identity both before/after refresh via the coordinator; the app must still handle platform account-change notifications, including identity changes while requests are in flight. If account verification becomes unavailable the coordinator rejects that lease. A failed data fetch preserves prior rows only when re-verification succeeds. Offline cached content is read-only and must not be represented as fresh authoritative data.
 
-When your own cloud mutation succeeds, you can call `applyCommittedChanges(saved:deleted:session:)` with complete confirmed records and exact confirmed deleted IDs; this updates **only SQLite**. Alternatively `invalidate(session:)` removes that local cache namespace and invalidates its lease. Never enqueue or replay cloud mutations from these snapshots.
+When your own cloud mutation succeeds, you can call `applyCommittedChanges(saved:deleted:session:)` with complete confirmed records and exact confirmed deleted IDs; this updates **only SQLite**. Alternatively `invalidate(session:)` removes that local cache namespace and invalidates its lease. Never enqueue or replay cloud mutations from these snapshots. If a zone checkpoint exists, a direct mutation invalidates that checkpoint and starts a new full reconciliation on the next zone refresh, because the direct record may be newer than an earlier token.
+
+## Incremental zone synchronization
+
+The optional `ZoneDeltaBackend` supplies complete, bounded pages and an opaque token. The native adapter uses Apple's private custom-zone changes API with no desiredKeys projection. A page with an unsupported/partial record or any per-record error fails as a whole without advancing its token. Use a zone whose record fields are supported by this package.
+
+```swift
+// Given a verified CloudKitCache whose backend conforms to ZoneDeltaBackend:
+let updates = try await cache.events(session: session)
+let outcome = try await cache.refreshZone(session: session, maxPages: 4, pageLimit: 100)
+let status = try await cache.zoneSyncStatus(session: session)
+// .moreComing: explicitly schedule another bounded call when appropriate.
+// .rebuildRequired: a token expired; a later explicit call starts a full traversal.
+// .zoneUnavailable: preserve old stale rows; do not create a zone.
+```
+
+A nil token starts a full traversal. Pages are stored in private staging across calls/relaunches. Existing displayed cache records remain stale but intact; absent records are removed only when the complete traversal is confirmed, and the new snapshot and final token publish atomically. Subsequent incremental pages atomically apply confirmed changes/deletions with the next token. The entire zone stays stale until the final page succeeds. No-change completion updates only a checkpoint timestamp, not all rows.
+
+The bounded `AsyncStream<CacheEvent>` is a coalescible local hint: requery on **any** event with the same active lease, not just recordsChanged. It finishes when the lease is invalidated. It contains neither user record content nor raw account IDs or tokens. The library does not itself subscribe to Push, poll, or start tasks on a schedule. Consumers may supply silent Push/foreground/manual refresh triggers. See [zone delta design](docs/zone-delta.md).
 
 ## Storage and security
 
-Use a dedicated sandbox-protected, owner-only directory (0700) with a unique cache filename. The file is created with 0600 permissions, SQLite no-follow open, application ID and format version checks; symlink/nonregular/hardlinked files, insecure permissions and unexpected WAL files are rejected. SQLite transactions use a rollback journal and full synchronization. Corruption fails closed; this package never automatically deletes/repairs an unrelated file. Explicitly discard/rebuild a known cache file only under the application's own policy after closing all handles. The cache is not the authoritative store.
+Use a dedicated sandbox-protected, owner-only directory (0700) with a unique cache filename. The file is created with 0600 permissions, SQLite no-follow open, application ID and format version checks (v1 cache files migrate locally and atomically to v2; the old library fails closed on v2); symlink/nonregular/hardlinked files, insecure permissions and unexpected WAL files are rejected. SQLite transactions use a rollback journal and full synchronization. Corruption fails closed; this package never automatically deletes/repairs an unrelated file. Explicitly discard/rebuild a known cache file only under the application's own policy after closing all handles. The cache is not the authoritative store.
 
 Records may contain sensitive data. SQLite is **not encrypted by this package**. Use platform sandbox and file protection appropriate to the application; protect the directory and SQLite journal, exclude derived cache files from backups as appropriate, and handle sign-out/data erasure according to the application's privacy policy. The scope namespace is hashed, not a secret or encryption mechanism. This is not protection against an attacker with access as the same user or the app process.
 
@@ -75,7 +93,7 @@ xcodebuild -scheme cloudkit-cache-swift -configuration Release \
   -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
-Tests use synthetic records, SQLite in isolated temporary directories and an injected backend. No live CloudKit subscriptions, accounts, zones, writes or schema are needed. Actual signed iOS/macOS network interoperability and push/delta reconciliation are not yet verified.
+Tests use synthetic records, SQLite in isolated temporary directories and an injected backend. No live CloudKit subscriptions, accounts, zones, writes or schema are needed. Actual signed iOS/macOS network interoperability, native CloudKit delta semantics and push delivery are not verified; the delta state machine is tested with synthetic pages.
 
 ## License
 

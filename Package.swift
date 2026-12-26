@@ -8,6 +8,6 @@ let package = Package(
     targets: [
         .systemLibrary(name: "CSQLite"),
         .target(name: "CloudKitCache", dependencies: ["CSQLite"]),
-        .testTarget(name: "CloudKitCacheTests", dependencies: ["CloudKitCache"])
+        .testTarget(name: "CloudKitCacheTests", dependencies: ["CloudKitCache", "CSQLite"])
     ]
 )
