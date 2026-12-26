@@ -6,7 +6,7 @@ import Foundation
 /// custom zone. The environment provider MUST attest the actual signed
 /// CloudKit environment; CloudKit has no public environment property on
 /// CKContainer or CKDatabase. Do not substitute a presumed environment.
-public struct NativeCloudKitReadBackend: ZoneDeltaBackend, CloudQueryBackend {
+public struct NativeCloudKitReadBackend: ZoneDeltaBackend, CloudQueryBackend, CloudFullRecordBatchBackend {
     public let zoneTokenFormat = "apple.ckrecordzone-change-token.v1"
     private let container: CKContainer
     private let zoneID: CKRecordZone.ID
@@ -121,6 +121,22 @@ public struct NativeCloudKitReadBackend: ZoneDeltaBackend, CloudQueryBackend {
         try Task.checkCancellation()
         try validateQueryPage(result, recordType: binding.recordType, limit: limit, scope: scope)
         if let next = result.queryCursor { await queryCursors.remember(next, binding: binding) }
+        return result
+    }
+
+    public func fullRecords(for ids: [RecordID], scope: CacheScope) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
+        guard ids.count <= CloudKitCache.maximumBatch else { throw CacheError.limitExceeded }
+        var distinct = Set<RecordID>()
+        for id in ids {
+            try id.validate(in: scope)
+            guard distinct.insert(id).inserted else { throw CacheError.duplicateIdentifier }
+        }
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        let result = try await container.privateCloudDatabase.records(for: ids.map(\.cloudKitID), desiredKeys: nil)
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        try validateProjectedResults(result, ids: ids, scope: scope)
         return result
     }
 
