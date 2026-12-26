@@ -9,16 +9,33 @@ final class SQLiteStore {
     static let maximumPayload = 1_048_576
     static let maximumBatchBytes = 8_388_608
     private var db: OpaquePointer!
+    private var ownerFD: Int32 = -1
     private let encoder: JSONEncoder
     private let decoder = JSONDecoder()
 
-    init(url: URL) throws {
+    init(url: URL, exclusiveOwner: Bool = false) throws {
         let (path, created) = try Self.preparePath(url)
+        // Separate inert lock file: Darwin flock on the database itself
+        // conflicts with SQLite's own file locking. Never unlink the lock
+        // while another owner may exist.
+        let fd = open(path + ".owner-lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard fd >= 0 else { throw CacheError.insecureFile }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_uid == geteuid(),
+              info.st_nlink == 1, info.st_mode & 0o077 == 0, info.st_size == 0 else {
+            close(fd); throw CacheError.insecureFile
+        }
+        guard flock(fd, (exclusiveOwner ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0 else {
+            close(fd); throw CacheError.storeInUse
+        }
+        ownerFD = fd
         var opened: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW
         let rc = sqlite3_open_v2(path, &opened, flags, nil)
         guard rc == SQLITE_OK, let opened else {
             if let opened { sqlite3_close(opened) }
+            close(fd); ownerFD = -1
             throw CacheError.databaseFailure(rc)
         }
         db = opened
@@ -58,11 +75,12 @@ final class SQLiteStore {
         } catch {
             sqlite3_close(opened)
             db = nil
+            close(fd); ownerFD = -1
             throw error
         }
     }
 
-    deinit { if let db { sqlite3_close(db) } }
+    deinit { if let db { sqlite3_close(db) }; if ownerFD >= 0 { close(ownerFD) } }
 
     private static func preparePath(_ url: URL) throws -> (String, Bool) {
         guard url.isFileURL, !url.lastPathComponent.isEmpty,
@@ -653,10 +671,11 @@ final class SQLiteStore {
         }
     }
 
-    func invalidate(scope: CacheScope) throws {
+    func invalidate(scope: CacheScope, requireEmptyOutbox: Bool = false) throws {
         // Pending writes are durable user data. Never erase them during a
         // disposable replica invalidation or zone reset.
         try transaction {
+            if requireEmptyOutbox, try pendingCounts(scope: scope).count != 0 { throw CacheError.pendingWork }
             try clearRows(table: .records, scope: scope)
             try clearRows(table: .staging, scope: scope)
             let s = try statement("DELETE FROM zone_sync WHERE scope=?")

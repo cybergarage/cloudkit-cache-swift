@@ -4,7 +4,7 @@ import Foundation
 
 /// Explicitly chosen by write-capable callers. The read-only native adapter
 /// remains mutation-free; the cache separately requires .enabled write mode.
-public struct NativeCloudKitWriteBackend: ZoneDeltaBackend, CloudWriteBackend {
+public struct NativeCloudKitWriteBackend: ZoneDeltaBackend, CloudAtomicWriteBackend {
     private let read: NativeCloudKitReadBackend
     private let container: CKContainer
     public var zoneTokenFormat: String { read.zoneTokenFormat }
@@ -89,5 +89,30 @@ public struct NativeCloudKitWriteBackend: ZoneDeltaBackend, CloudWriteBackend {
         } catch let error as CKError where error.code == .serverRecordChanged || error.code == .unknownItem {
             throw WriteBackendFailure.conflict
         }
+    }
+
+    public func supportsAtomicWrites(scope: CacheScope) async throws -> Bool {
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        let zone = try await container.privateCloudDatabase.recordZone(for: .init(zoneName: scope.zoneName, ownerName: scope.zoneOwnerName))
+        guard sameBytes(zone.zoneID.zoneName, scope.zoneName), sameBytes(zone.zoneID.ownerName, scope.zoneOwnerName),
+              try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        return zone.capabilities.contains(.atomic)
+    }
+
+    public func validatePrepared(saving: [RecordSaveRequest], deleting: [RecordID], scope: CacheScope) throws {
+        for request in saving { _ = try Self.materialize(request, scope: scope) }
+        for id in deleting { try id.validate(in: scope) }
+    }
+
+    public func modifyRecords(saving: [RecordSaveRequest], deleting: [RecordID],
+                              scope: CacheScope) async throws -> NativeRecordModificationResult {
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        let records = try saving.map { try Self.materialize($0, scope: scope) }
+        for id in deleting { try id.validate(in: scope) }
+        try Task.checkCancellation()
+        // Single native request. Return the real SDK result and native errors.
+        return try await container.privateCloudDatabase.modifyRecords(
+            saving: records, deleting: deleting.map(\.cloudKitID),
+            savePolicy: .ifServerRecordUnchanged, atomically: true)
     }
 }

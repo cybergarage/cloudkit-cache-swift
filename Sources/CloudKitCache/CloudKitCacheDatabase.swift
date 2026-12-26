@@ -12,6 +12,29 @@ public enum CloudKitCacheDatabaseMode: Sendable {
     case remoteConfirmed
 }
 
+/// Read behavior is independent of write acknowledgement policy.
+public enum CloudKitReadPolicy: Sendable {
+    /// Return an effective local value (including stale/pending); unknown
+    /// records throw cacheMiss. Explicit refresh/synchronization is required.
+    case cacheOnly
+    /// Exact authoritative network fetch with genuine server metadata.
+    case remoteConfirmed
+}
+
+public enum CloudKitWritePolicy: Sendable {
+    /// Durable local acceptance of a single absolute save; sync separately.
+    case writeBack
+    /// Online conditional save and actual server acknowledgement.
+    case writeThrough
+}
+
+public enum OnlineAtomicOperations: Sendable {
+    case disabled
+    /// In writeBack mode, groups/delete require a live native server ACK.
+    /// They are never enqueued, even if connectivity is absent.
+    case allowed
+}
+
 public enum DatabaseRecordStatus: Equatable, Sendable {
     case fresh(verifiedAt: Date)
     case stale(verifiedAt: Date)
@@ -24,6 +47,9 @@ public enum DatabaseRecordStatus: Equatable, Sendable {
 public actor CloudKitCacheDatabase {
     public nonisolated let databaseScope: CKDatabase.Scope = .private
     public nonisolated let mode: CloudKitCacheDatabaseMode
+    public nonisolated let readPolicy: CloudKitReadPolicy
+    public nonisolated let writePolicy: CloudKitWritePolicy
+    private nonisolated let onlineAtomicOperations: OnlineAtomicOperations
     private let cache: CloudKitCache
     private let session: CacheSession
     private var closed = false
@@ -46,6 +72,27 @@ public actor CloudKitCacheDatabase {
 
     public init(cache: CloudKitCache, session: CacheSession, mode: CloudKitCacheDatabaseMode) {
         self.cache = cache; self.session = session; self.mode = mode
+        self.readPolicy = mode == .localFirst ? .cacheOnly : .remoteConfirmed
+        self.writePolicy = mode == .localFirst ? .writeBack : .writeThrough
+        self.onlineAtomicOperations = .disabled
+    }
+
+    public init(cache: CloudKitCache, session: CacheSession, readPolicy: CloudKitReadPolicy = .cacheOnly,
+                writePolicy: CloudKitWritePolicy, onlineAtomicOperations: OnlineAtomicOperations = .disabled) {
+        self.cache = cache; self.session = session; self.readPolicy = readPolicy
+        self.writePolicy = writePolicy; self.onlineAtomicOperations = onlineAtomicOperations
+        // Legacy mode is retained as a compatibility shorthand; use the
+        // individual policies for new integrations.
+        self.mode = writePolicy == .writeBack ? .localFirst : .remoteConfirmed
+    }
+
+    public static func connect(cache: CloudKitCache, expectedScope: CacheScope,
+                               readPolicy: CloudKitReadPolicy = .cacheOnly,
+                               writePolicy: CloudKitWritePolicy,
+                               onlineAtomicOperations: OnlineAtomicOperations = .disabled) async throws -> CloudKitCacheDatabase {
+        let session = try await cache.activate(expected: expectedScope)
+        return .init(cache: cache, session: session, readPolicy: readPolicy,
+                     writePolicy: writePolicy, onlineAtomicOperations: onlineAtomicOperations)
     }
 
     public static func connect(cache: CloudKitCache, expectedScope: CacheScope,
@@ -60,8 +107,20 @@ public actor CloudKitCacheDatabase {
                                expectedScope: CacheScope, mode: CloudKitCacheDatabaseMode,
                                verifiedEnvironment: @escaping @Sendable () throws -> CloudEnvironment) async throws -> CloudKitCacheDatabase {
         let backend = NativeCloudKitWriteBackend(container: container, zoneID: zoneID, verifiedEnvironment: verifiedEnvironment)
-        let cache = try CloudKitCache(fileURL: fileURL, backend: backend, writeMode: .enabled)
+        let cache = try CloudKitCache(fileURL: fileURL, backend: backend, writeMode: .enabled,
+                                      exclusiveOwner: mode == .remoteConfirmed)
         return try await connect(cache: cache, expectedScope: expectedScope, mode: mode)
+    }
+
+    public static func connect(fileURL: URL, container: CKContainer, zoneID: CKRecordZone.ID,
+                               expectedScope: CacheScope, readPolicy: CloudKitReadPolicy = .cacheOnly,
+                               writePolicy: CloudKitWritePolicy, onlineAtomicOperations: OnlineAtomicOperations = .disabled,
+                               verifiedEnvironment: @escaping @Sendable () throws -> CloudEnvironment) async throws -> CloudKitCacheDatabase {
+        let backend = NativeCloudKitWriteBackend(container: container, zoneID: zoneID, verifiedEnvironment: verifiedEnvironment)
+        let cache = try CloudKitCache(fileURL: fileURL, backend: backend, writeMode: .enabled,
+                            exclusiveOwner: writePolicy == .writeThrough || onlineAtomicOperations == .allowed)
+        return try await connect(cache: cache, expectedScope: expectedScope, readPolicy: readPolicy,
+                                 writePolicy: writePolicy, onlineAtomicOperations: onlineAtomicOperations)
     }
 
     public func deactivate() async {
@@ -139,8 +198,8 @@ public actor CloudKitCacheDatabase {
         try checkOpen()
         let id = RecordID(recordID)
         try id.validate(in: session.scope)
-        switch mode {
-        case .localFirst:
+        switch readPolicy {
+        case .cacheOnly:
             let value = try await cache.record(id: id, session: session)
             try await checkLease()
             return try localValue(value)
@@ -164,7 +223,7 @@ public actor CloudKitCacheDatabase {
     /// absence authorizes one future new-record save in this same lease.
     public func refreshRecord(for recordID: CKRecord.ID) async throws -> CKRecord {
         try checkOpen()
-        if mode == .remoteConfirmed { return try await record(for: recordID) }
+        if readPolicy == .remoteConfirmed { return try await record(for: recordID) }
         let result = try await cache.refresh(id: RecordID(recordID), session: session)
         let local = try await cache.record(id: RecordID(recordID), session: session)
         try await checkLease()
@@ -200,8 +259,8 @@ public actor CloudKitCacheDatabase {
         let expectation = try expectation(for: record)
         let draft = RecordDraft(snapshot: try RecordSnapshot(cloudKitRecord: record, completeness: .complete))
         try draft.validate(in: session.scope)
-        switch mode {
-        case .localFirst:
+        switch writePolicy {
+        case .writeBack:
             let receipt = try await cache.save(draft, completeness: .complete, expectation: expectation, session: session)
             try await checkLease()
             // Update the original object's witness too, if the app ignores
@@ -209,7 +268,17 @@ public actor CloudKitCacheDatabase {
             let witness = LocalSaveExpectation.pending(revision: receipt.revision)
             remember(record, expectation: witness)
             return try unversioned(draft, expectation: witness)
-        case .remoteConfirmed:
+        case .writeThrough:
+            if cache.hasOnlineAtomicTransport() {
+                let response = try await cache.modifyRecordsRemoteConfirmed(
+                    saving: [.init(draft: draft, expectation: expectation)], deleting: [], session: session)
+                try await checkLease()
+                guard let result = response.saveResults[record.recordID] else { throw CacheError.unconfirmedRemoteWrite }
+                let saved = try result.get()
+                remember(saved, expectation: saved.recordChangeTag.map { .confirmed(changeTag: $0) })
+                return saved
+            }
+            // Compatibility for pre-existing injected single-write backends.
             let snapshot = try await cache.saveRemoteConfirmed(draft, completeness: .complete,
                                                                 expectation: expectation, session: session)
             try await checkLease()
@@ -228,13 +297,32 @@ public actor CloudKitCacheDatabase {
     public func modifyRecords(saving recordsToSave: [CKRecord], deleting recordIDsToDelete: [CKRecord.ID],
                               savePolicy: CKModifyRecordsOperation.RecordSavePolicy = .ifServerRecordUnchanged,
                               atomically: Bool = true) async throws -> (saveResults: [CKRecord.ID: Result<CKRecord, Error>], deleteResults: [CKRecord.ID: Result<Void, Error>]) {
-        // Guard the ENTIRE operation before any side effect. Do not split a
-        // multi-record transaction, ignore a save policy or queue a delete.
-        guard recordsToSave.count == 1, recordIDsToDelete.isEmpty, savePolicy == .ifServerRecordUnchanged, atomically
-        else { throw CacheError.notImplemented }
-        let record = recordsToSave[0]
-        let saved = try await save(record)
-        return ([record.recordID: .success(saved)], [:])
+        // Guard the ENTIRE operation before any side effect.
+        guard savePolicy == .ifServerRecordUnchanged, atomically,
+              !recordsToSave.isEmpty || !recordIDsToDelete.isEmpty else { throw CacheError.notImplemented }
+        let atomicAvailable = cache.hasOnlineAtomicTransport()
+        if recordsToSave.count == 1, recordIDsToDelete.isEmpty,
+           writePolicy == .writeBack || !atomicAvailable {
+            let record = recordsToSave[0]
+            return ([record.recordID: .success(try await save(record))], [:])
+        }
+        guard writePolicy == .writeThrough || onlineAtomicOperations == .allowed else { throw CacheError.notImplemented }
+        try checkOpen()
+        guard recordsToSave.count <= CloudKitCache.maximumBatch,
+              recordIDsToDelete.count <= CloudKitCache.maximumBatch - recordsToSave.count else { throw CacheError.limitExceeded }
+        let intents = try recordsToSave.map { record in
+            OnlineSaveIntent(draft: .init(snapshot: try RecordSnapshot(cloudKitRecord: record, completeness: .complete)),
+                             expectation: try expectation(for: record))
+        }
+        let response = try await cache.modifyRecordsRemoteConfirmed(
+            saving: intents, deleting: recordIDsToDelete.map(RecordID.init), session: session)
+        try await checkLease()
+        for result in response.saveResults.values {
+            if case .success(let record) = result {
+                remember(record, expectation: record.recordChangeTag.map { .confirmed(changeTag: $0) })
+            }
+        }
+        return response
     }
 
     public func syncStatus(for recordID: CKRecord.ID) async throws -> DatabaseRecordStatus {
@@ -259,20 +347,29 @@ public actor CloudKitCacheDatabase {
         return try await cache.events(session: session)
     }
 
+    /// Explicit inbound-only reconciliation for either write policy. In
+    /// particular writeThrough never schedules or drains an outbox.
+    public func refreshZone(maxPages: Int = 4, pageLimit: Int = CloudKitCache.maximumBatch) async throws -> ZoneRefreshResult {
+        try checkOpen()
+        let result = try await cache.refreshZone(session: session, maxPages: maxPages, pageLimit: pageLimit)
+        try await checkLease()
+        return result
+    }
+
     public func synchronize(maxMutations: Int = 10, maxPages: Int = 4, pageLimit: Int = CloudKitCache.maximumBatch) async throws -> LocalSyncResult {
-        guard mode == .localFirst else { throw CacheError.notImplemented }
+        guard writePolicy == .writeBack else { throw CacheError.notImplemented }
         try checkOpen()
         return try await cache.synchronize(session: session, maxMutations: maxMutations, maxPages: maxPages, pageLimit: pageLimit)
     }
 
     public func setAutomaticSynchronization(_ enabled: Bool) async throws {
-        guard mode == .localFirst else { throw CacheError.notImplemented }
+        guard writePolicy == .writeBack else { throw CacheError.notImplemented }
         try checkOpen()
         try await cache.setAutomaticSynchronization(enabled, session: session)
     }
 
     public func notifySynchronizationOpportunity() async throws {
-        guard mode == .localFirst else { throw CacheError.notImplemented }
+        guard writePolicy == .writeBack else { throw CacheError.notImplemented }
         try checkOpen(); try await cache.notifySynchronizationOpportunity(session: session)
     }
 
@@ -280,7 +377,13 @@ public actor CloudKitCacheDatabase {
     // No implicit native passthrough, schema/zone/subscription changes or
     // invented cursor/remote query result. These always fail before effects.
 
-    public func deleteRecord(withID recordID: CKRecord.ID) async throws -> CKRecord.ID { throw CacheError.notImplemented }
+    public func deleteRecord(withID recordID: CKRecord.ID) async throws -> CKRecord.ID {
+        let result = try await modifyRecords(saving: [], deleting: [recordID],
+                                             savePolicy: .ifServerRecordUnchanged, atomically: true)
+        guard let deleted = result.deleteResults[recordID] else { throw CacheError.unconfirmedRemoteWrite }
+        try deleted.get()
+        return recordID
+    }
 
     public func records(matching query: CKQuery, inZoneWith zoneID: CKRecordZone.ID? = nil,
                         desiredKeys: [CKRecord.FieldKey]? = nil,

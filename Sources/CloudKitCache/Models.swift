@@ -11,7 +11,7 @@ public enum CacheError: Error, Equatable, Sendable {
     case deltaUnsupported, invalidToken, tokenFormatMismatch, checkpointChanged, stalledPage
     case writesDisabled, unsupportedWrite, unverifiedWriteBase, outboxChanged, pendingWork, writeConflict
     case notImplemented, cacheMiss, staleLocalRevision, unverifiableSystemFields, unconfirmedRemoteWrite
-    case databaseFailure(Int32)
+    case databaseFailure(Int32), storeInUse, exclusiveOwnerRequired
 }
 
 public enum CloudEnvironment: String, Codable, Sendable { case development, production }

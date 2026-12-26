@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import Foundation
+import CloudKit
 
 public enum LocalWriteMode: Sendable { case disabled, enabled }
 
@@ -160,4 +161,29 @@ struct OutboxEntry: Codable, Equatable {
         guard (0...CloudKitCache.maximumSendAttempts).contains(head.attempts),
               head.state != .queued || head.attempts == 0 else { throw CacheError.corruptedStore }
     }
+}
+
+/// Exact native atomic result; no local synthetic acknowledgement.
+public typealias NativeRecordModificationResult = (
+    saveResults: [CKRecord.ID: Result<CKRecord, Error>],
+    deleteResults: [CKRecord.ID: Result<Void, Error>]
+)
+
+/// Optional online-only transport. No group is accepted in the durable outbox.
+public protocol CloudAtomicWriteBackend: CloudWriteBackend {
+    func supportsAtomicWrites(scope: CacheScope) async throws -> Bool
+    func validatePrepared(saving: [RecordSaveRequest], deleting: [RecordID], scope: CacheScope) throws
+    func modifyRecords(saving: [RecordSaveRequest], deleting: [RecordID],
+                       scope: CacheScope) async throws -> NativeRecordModificationResult
+}
+
+public extension CloudAtomicWriteBackend {
+    // Test/custom transport may have a different metadata encoding; native
+    // transport overrides with exact SDK materialization before invalidation.
+    func validatePrepared(saving: [RecordSaveRequest], deleting: [RecordID], scope: CacheScope) throws {}
+}
+
+struct OnlineSaveIntent: Sendable {
+    let draft: RecordDraft
+    let expectation: LocalSaveExpectation
 }
