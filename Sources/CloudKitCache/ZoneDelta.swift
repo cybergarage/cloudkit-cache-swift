@@ -69,7 +69,7 @@ public struct ZoneRefreshResult: Equatable, Sendable {
 /// A bounded, coalescible local notification. Consumers requery the same
 /// session; no record content, raw account or token is exposed here.
 public struct CacheEvent: Equatable, Sendable {
-    public enum Reason: Equatable, Sendable { case initial, statusChanged, recordsChanged }
+    public enum Reason: Equatable, Sendable { case initial, statusChanged, recordsChanged, cachePublicationFailed }
     public let reason: Reason
     public let status: ZoneSyncStatus
     public let revision: UInt64

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import Foundation
+import CloudKit
 
 /// Actor-isolated CloudKit replica cache with opt-in durable local-first saves.
-/// By default no CloudKit mutation is possible; only synchronize can dispatch
-/// an explicitly enabled, locally accepted conditional save.
+/// By default no CloudKit mutation is possible. Opt-in local saves can be
+/// synchronized from the durable outbox; online-only writes are strictly fenced.
 public actor CloudKitCache {
     public static let maximumBatch = 100
     public static let maximumPages = 10
@@ -14,6 +15,8 @@ public actor CloudKitCache {
     private let clock: @Sendable () -> Date
     private let maxAge: TimeInterval
     private let writeMode: LocalWriteMode
+    private let exclusiveOwner: Bool
+    private nonisolated let onlineAtomicTransport: Bool
     private var absenceProofs = Set<RecordID>()
     // An old worker retains its lock until its suspended call exits, even
     // after scope revocation. New account writes may queue locally meanwhile.
@@ -31,11 +34,13 @@ public actor CloudKitCache {
     private var revision: UInt64 = 0
 
     public init(fileURL: URL, backend: any CloudRecordBackend, maxAge: TimeInterval = 300,
-                writeMode: LocalWriteMode = .disabled,
+                writeMode: LocalWriteMode = .disabled, exclusiveOwner: Bool = false,
                 clock: @escaping @Sendable () -> Date = { .now }) throws {
         guard maxAge.isFinite, maxAge >= 0 else { throw CacheError.invalidRecord }
         if writeMode == .enabled, !(backend is any CloudWriteBackend) { throw CacheError.writesDisabled }
-        self.store = try SQLiteStore(url: fileURL)
+        self.store = try SQLiteStore(url: fileURL, exclusiveOwner: exclusiveOwner)
+        self.exclusiveOwner = exclusiveOwner
+        self.onlineAtomicTransport = backend is any CloudAtomicWriteBackend
         self.backend = backend; self.maxAge = maxAge; self.clock = clock; self.writeMode = writeMode
     }
 
@@ -437,6 +442,135 @@ public actor CloudKitCache {
         try apply(saved: [confirmation], deleted: [], session: session)
         publish(.recordsChanged, session: session)
         return confirmation.snapshot
+    }
+
+    nonisolated func hasOnlineAtomicTransport() -> Bool { onlineAtomicTransport }
+
+    /// One online atomic request, never a durable queue or an automatic retry.
+    /// The exclusive cache owner prevents another library connection from
+    /// enqueueing while the actor is suspended in CloudKit.
+    func modifyRecordsRemoteConfirmed(saving intents: [OnlineSaveIntent], deleting: [RecordID],
+                                      session: CacheSession) async throws -> NativeRecordModificationResult {
+        try verify(session)
+        _ = try writeBackend()
+        guard let writer = backend as? any CloudAtomicWriteBackend else { throw CacheError.notImplemented }
+        guard exclusiveOwner else { throw CacheError.exclusiveOwnerRequired }
+        guard !intents.isEmpty || !deleting.isEmpty else { throw CacheError.notImplemented }
+        guard intents.count <= Self.maximumBatch, deleting.count <= Self.maximumBatch - intents.count else { throw CacheError.limitExceeded }
+        var ids = Set<RecordID>()
+        // Bound complete proposed values and later base metadata. JSON size is
+        // deliberately conservative, not a claim about actual wire overhead.
+        let encoder = JSONEncoder()
+        var size = 0
+        func addBytes(_ bytes: Int) throws {
+            guard bytes >= 0, bytes <= 1_048_576 - size else { throw CacheError.limitExceeded }
+            size += bytes
+        }
+        for intent in intents {
+            try intent.draft.validate(in: session.scope)
+            guard ids.insert(intent.draft.id).inserted else { throw CacheError.duplicateIdentifier }
+            if case .pending = intent.expectation { throw CacheError.pendingWork }
+            try addBytes(try encoder.encode(intent.draft).count)
+        }
+        for id in deleting {
+            try id.validate(in: session.scope)
+            guard ids.insert(id).inserted else { throw CacheError.duplicateIdentifier }
+            try addBytes(try encoder.encode(id).count)
+        }
+        guard syncWorker == nil, refreshing == nil else { throw CacheError.refreshInProgress }
+        guard try store.pendingCounts(scope: session.scope).count == 0 else { throw CacheError.pendingWork }
+        for intent in intents {
+            try store.checkExpectation(scope: session.scope, id: intent.draft.id, expectation: intent.expectation,
+                                       absent: absenceProofs.contains(intent.draft.id))
+        }
+        let worker = UUID()
+        var publicationFailed = false
+        syncWorker = worker; strictRemoteWorker = worker
+        defer {
+            if syncWorker == worker { syncWorker = nil; publish(publicationFailed ? .cachePublicationFailed : .statusChanged, session: session) }
+            if strictRemoteWorker == worker { strictRemoteWorker = nil }
+        }
+        try await verifyRemotely(session)
+        guard try await writer.supportsAtomicWrites(scope: session.scope) else { throw CacheError.notImplemented }
+        try await verifyRemotely(session)
+        var requests: [RecordSaveRequest] = []
+        for intent in intents {
+            let draft = intent.draft
+            let observed = try await writer.fetchRecord(id: draft.id, scope: session.scope)
+            try await verifyRemotely(session)
+            try store.checkExpectation(scope: session.scope, id: draft.id, expectation: intent.expectation,
+                                       absent: absenceProofs.contains(draft.id))
+            let base: SaveBase
+            switch (intent.expectation, observed) {
+            case (.absent, .confirmedMissing(let id)):
+                guard id == draft.id else { throw CacheError.invalidRecord }
+                base = .confirmedAbsent
+            case (.confirmed(let tag), .record(let current)):
+                guard current.completeness == .complete, current.snapshot.id == draft.id,
+                      sameBytes(current.snapshot.recordType, draft.recordType),
+                      let version = current.snapshot.changeTag, sameBytes(version, tag) else { throw CacheError.writeConflict }
+                try current.snapshot.validate(in: session.scope)
+                try addBytes(try encoder.encode(current.snapshot).count)
+                base = .existing(current.snapshot)
+            default: throw CacheError.writeConflict
+            }
+            requests.append(.init(revision: UUID(), draft: draft, base: base))
+        }
+        try writer.validatePrepared(saving: requests, deleting: deleting, scope: session.scope)
+        try await verifyRemotely(session); try Task.checkCancellation()
+        guard try store.pendingCounts(scope: session.scope).count == 0 else { throw CacheError.pendingWork }
+        // Delete may cascade to unlisted records. Clear the disposable scope
+        // including its staged rows/token; a save-only request needs just its
+        // affected rows invalidated. Never erase pending/outbox data.
+        if deleting.isEmpty {
+            try store.apply(scope: session.scope, saved: [], deleted: intents.map { $0.draft.id }, verifiedAt: clock())
+        } else {
+            try store.invalidate(scope: session.scope, requireEmptyOutbox: true)
+        }
+        absenceProofs.removeAll()
+        publish(.recordsChanged, session: session)
+        try Task.checkCancellation()
+        let response: NativeRecordModificationResult
+        do { response = try await writer.modifyRecords(saving: requests, deleting: deleting, scope: session.scope) }
+        catch {
+            // Native error retained; the earlier durable invalidation means
+            // neither an unknown commit nor a known rejection looks fresh.
+            try await verifyRemotely(session)
+            throw error
+        }
+        try await verifyRemotely(session)
+        guard Set(response.saveResults.keys.map(RecordID.init)) == Set(intents.map { $0.draft.id }),
+              Set(response.deleteResults.keys.map(RecordID.init)) == Set(deleting) else { throw CacheError.unconfirmedRemoteWrite }
+        // A native atomic failure is normally thrown. Return genuine per-ID
+        // failures if present, but mixed success/failure cannot be trusted as
+        // a confirmed atomic result.
+        let saveSuccesses = response.saveResults.values.compactMap { try? $0.get() }
+        let deletionSuccesses = response.deleteResults.values.reduce(0) { count, result in
+            if case .success = result { return count + 1 }; return count
+        }
+        let total = intents.count + deleting.count
+        let success = saveSuccesses.count + deletionSuccesses
+        if success == 0 { return response }
+        guard success == total else { throw CacheError.unconfirmedRemoteWrite }
+        var complete: [ConfirmedRecord] = []
+        var cachePublicationPossible = true
+        for request in requests {
+            guard let result = response.saveResults[request.draft.id.cloudKitID], case .success(let record) = result,
+                  RecordID(record.recordID) == request.draft.id,
+                  sameBytes(record.recordType, request.draft.recordType) else { throw CacheError.unconfirmedRemoteWrite }
+            // The native record is the authoritative returned object. If it
+            // cannot be represented completely, leave the disposable replica
+            // invalidated rather than converting a success into a failed write.
+            if let snapshot = try? RecordSnapshot(cloudKitRecord: record, completeness: .complete),
+               snapshot.changeTag != nil {
+                complete.append(.init(snapshot: snapshot, completeness: .complete))
+            } else { cachePublicationPossible = false }
+        }
+        if cachePublicationPossible {
+            do { try apply(saved: complete, deleted: deleting, session: session); publish(.recordsChanged, session: session) }
+            catch { publicationFailed = true }
+        } else { publicationFailed = true }
+        return response
     }
 
     private enum Reconciliation {

@@ -12,7 +12,7 @@ Given an app-owned signed CKContainer, an exact private custom zone, a verified 
 // Compatibility facade:
 let db = try await CloudKitCacheDatabase.connect(
     fileURL: storeURL, container: container, zoneID: zoneID,
-    expectedScope: scope, mode: .localFirst,
+    expectedScope: scope, readPolicy: .cacheOnly, writePolicy: .writeBack,
     verifiedEnvironment: actualSignedCloudKitEnvironment
 )
 
@@ -24,34 +24,66 @@ let result = try await db.modifyRecords(
     savePolicy: .ifServerRecordUnchanged, atomically: true
 )
 let saved = try result.saveResults[id]?.get()
-let status = try await db.syncStatus(for: id) // localFirst: pending, not server ACK
+let status = try await db.syncStatus(for: id) // writeBack: pending, not server ACK
 ```
 
 The example assumes a full existing cached record. A cache miss is unknown, not a server unknownItem. Use explicit refreshRecord(for:) or zone synchronization to populate the cache. A new unversioned record requires a full exact-ID fetch that establishes confirmed absence in the current verified lease. Never infer absence from a cache miss. The initializer can also accept an already activated cache/session; users must provide actual signed CloudKit environment, not a hardcoded guess.
 
-Local-first explicitly changes save semantics: it returns a *copy of a durably accepted local value* with no server change tag and no claimed authoritative system fields. The caller queries syncStatus(for:) and events(), calls synchronize or opts into in-process automatic triggers. For an existing record, the facade tracks a bounded weak witness of the exact issued object's observed confirmed tag or local revision; a stale copy or unknown externally projected CKRecord cannot overwrite a newer local value. A projected pending record's old witness expires when that revision is superseded/acknowledged; re-read before a new edit. Do not concurrently mutate one CKRecord instance across tasks.
+## Independent read and write policies
 
-Remote-confirmed mode retrieves full authoritative values from the backend and reconstructs genuine archived system fields (tag checked against the backend snapshot). A single strict online conditional save is fenced by the same coordinator and requires no pending outbox for the scope. It does not queue, retry or send other records. On uncertain network/ack result it throws; the replica row was invalidated before the attempt, and the caller must re-read to reconcile. It never fabricates a new tag or returns a false server success. Use the returned genuine CKRecord for a subsequent strict edit. A missing/invalid system field archive is an explicit error, not invented metadata.
+- Read policy `.cacheOnly` (new initializer default) returns complete effective cached values, including stale/pending values; unknown means `cacheMiss`. There is no hidden network fallback. Use `refreshRecord(for:)` or inbound-only `refreshZone()` explicitly (available with either write policy). `.remoteConfirmed` performs an authoritative online read, checks genuine archived server system fields, and does not overlay pending local values. This is independent of the write policy.
+- Write policy `.writeBack` means a single full absolute save returns a durably accepted local value, not a server ACK. Returned local copies carry no invented change tag. The caller queries `syncStatus(for:)` and `events()`, then synchronizes explicitly or opts into in-process automatic triggers. For an existing record, the facade tracks a bounded weak witness of the exact issued object's confirmed tag or local revision. Stale/untracked or incomplete objects cannot overwrite newer local state. Re-read after a superseded/acknowledged pending revision. Do not concurrently mutate the same CKRecord across tasks.
+- Write policy `.writeThrough` means online conditional save, with no offline acceptance or queue. Native construction opens the protected store exclusively; real SDK save results are returned. An existing cached read is still not a remote version guarantee: verify the exact complete base and its observed tag before conditional submission, or fail explicitly. Legacy injected single-save-only backends retain the existing strict single-save path but cannot implement a group; native online group transport requires exclusive owner.
+- Construction with the legacy `mode: .localFirst` remains equivalent to cacheOnly + writeBack; `mode: .remoteConfirmed` maps to remoteConfirmed + writeThrough. The legacy mode property reflects the write shorthand only with mixed independent policies; inspect readPolicy/writePolicy instead.
 
 ## Async API compatibility matrix
 
-| Method / option | localFirst | remoteConfirmed |
-| --- | --- | --- |
-| databaseScope | private fixed | private fixed |
-| record(for:), fetch(withRecordID:) (async convenience) | effective complete local cache; unversioned copy; cacheMiss on unknown | exact authoritative online fetch with genuine archived server metadata; confirmed missing maps to unknownItem |
-| records(for:desiredKeys:) | bounded up to 100 unique exact IDs, per-ID Result, desiredKeys must be nil | bounded sequential authoritative per-ID reads, per-ID Result, desiredKeys nil only |
-| save(_ record: CKRecord) | complete witnessed absolute local save; locally accepted unversioned copy and status | strict online conditional one-record save; genuine server record returned; no queue/replay |
-| modifyRecords(saving:deleting:savePolicy:atomically:) | one save / no deletes / ifServerRecordUnchanged / atomically true only; local acceptance | same one-save shape, strict remote acknowledgment |
-| records(for:desiredKeys:) non-nil desiredKeys (including []) | notImplemented | notImplemented |
-| modifyRecords with groups, deletes, other save policy or atomically false | notImplemented before any effects | notImplemented before any effects |
-| deleteRecord(withID:) | notImplemented | notImplemented |
-| records(matching:inZoneWith:desiredKeys:resultsLimit:) and records(continuingMatchFrom:desiredKeys:resultsLimit:) | notImplemented (no local predicate/cursor fabrication) | notImplemented (no implicit native bypass) |
-| recordZoneChanges(inZoneWith:since:desiredKeys:resultsLimit:) | notImplemented; use synchronize(), one checkpoint owner | notImplemented |
-| recordZone(for:), save(CKRecordZone), deleteRecordZone(withID:) | notImplemented | notImplemented |
-| subscription(for:), save(CKSubscription), deleteSubscription(withID:) | notImplemented | notImplemented |
-| CKContainer accountStatus/userRecordID; CKNotification; CKOperation.add/other unlisted SDK APIs | use original SDK as appropriate; not exposed by facade | same |
+### Reads (independent)
 
-Unsupported methods throw CacheError.notImplemented **before** touching backend or SQLite. Do not route arbitrary SDK methods through the facade or assume query completeness, full record-type coverage, or native batching/transport error equivalence. Per-ID reads are intentionally bounded/sequential; future SDK native batching/queries/opaque cursors would require a separate verified implementation. CKDatabase completion-handler APIs and system CKOperation interception are not part of this subset. Single-record strict preflight/version errors use explicit cache conflicts; underlying network errors propagate. No server schema or admin behavior is implemented.
+| Method | cacheOnly | remoteConfirmed |
+| --- | --- | --- |
+| record(for:), fetch(withRecordID:) | complete effective cache, unversioned copy, cacheMiss on unknown | authoritative online, genuine metadata; verified missing maps to unknownItem |
+| records(for:desiredKeys:) | up to 100 unique IDs, per-ID Result, nil desiredKeys | same bound, authoritative sequential reads, nil desiredKeys |
+| non-nil desiredKeys (including []) | notImplemented | notImplemented |
+| matching query / opaque cursor continuation | notImplemented | notImplemented |
+| recordZoneChanges(inZoneWith:since:desiredKeys:resultsLimit:) | notImplemented; single durable checkpoint owner | notImplemented |
+
+### Writes
+
+| Method / options | writeBack | writeThrough |
+| --- | --- | --- |
+| save(_ record: CKRecord) | complete witnessed, durable single-value local acceptance | strict online conditional save, actual server result |
+| modifyRecords: one save / no delete / CAS / atomic true | same single-value local acceptance | one online request |
+| modifyRecords: multiple saves and/or IDs to delete / CAS / atomic true | online-confirmed only with explicit onlineAtomicOperations: .allowed; otherwise notImplemented | online-confirmed, single native atomic operation |
+| deleteRecord(withID:) | same online-only opt-in | online unconditional ID deletion |
+| empty request, other policies, atomically false | notImplemented before effects | notImplemented before effects |
+| cross-zone, duplicate/overlapping IDs, unsupported values, limits | validation error before mutation | validation error before mutation |
+| zone/subscription administration, raw zone changes, unsupported SDK methods | notImplemented; no implicit native bypass | same |
+
+All modes use the exact private database/zone scope. Read-only injected cache rejects writes. Account/container status and system notifications remain original SDK APIs; no interception. See [Issue #9](https://github.com/cybergarage/cloudkit-cache-swift/issues/9) for planned online query/cursor/projection and zone capability read; these remain unimplemented in this write slice.
+
+## Online atomic operations
+
+```swift
+let db = try await CloudKitCacheDatabase.connect(
+    fileURL: storeURL, container: container, zoneID: zoneID,
+    expectedScope: scope, readPolicy: .remoteConfirmed,
+    writePolicy: .writeThrough, verifiedEnvironment: actualSignedCloudKitEnvironment
+)
+// first and second obtained from full facade reads and edited by caller
+let results = try await db.modifyRecords(
+    saving: [first, second], deleting: [obsoleteID],
+    savePolicy: .ifServerRecordUnchanged, atomically: true
+)
+let saved = try results.saveResults[first.recordID]!.get()
+try results.deleteResults[obsoleteID]!.get()
+```
+
+Write-back callers may opt in at construction using `onlineAtomicOperations: .allowed`. This does not turn groups or deletes into offline work. Injected backends must implement CloudAtomicWriteBackend and explicitly create a CloudKitCache with `exclusiveOwner: true`. A protected advisory ownership lock excludes other current library connections to that store, including other processes. Use one coordinator per store; do not concurrently write the SQLite file directly or with older library versions that do not participate in this lock. No new CloudKit schema or record type.
+
+The full request is bounded to at most 100 combined records, with a 1 MiB conservative encoded draft/base/ID budget; unsupported fields and excessive size fail rather than splitting. Exact zone capability .atomic and current account/lease are checked; scope-wide pending work, conflicts or busy synchronization prevent dispatch. Affected disposable replica rows and prior token/stage are invalidated before a single native request. Deletes may cascade, so any request that includes deletion invalidates the whole disposable zone replica, not the durable outbox or other scopes. Readback/reconciliation via refreshRecord(for:) or inbound-only refreshZone() is required after uncertainty or invalidation.
+
+**Deletion is not CAS.** CloudKit receives IDs for deletes; the save policy protects saved records only. Pre-reading a delete does not make it version-conditional. Domain code may have its own conditional guard record if all competing writers participate, but the library never invents one. There is no automatic delete/group replay, even after lost acknowledgement. Native per-ID and top-level errors propagate; malformed/mixed atomic acknowledgement is unconfirmed and must not be replayed. Complete confirmed server results may repopulate the disposable cache in one transaction. If cache publication fails after a genuine acknowledged success, return that success, leave cache invalidated, and emit cachePublicationFailed. Do not mistake an unsuccessful cache publication for a failed server mutation. On account revocation, stale session responses are suppressed.
 
 ## Validation and limits
 
