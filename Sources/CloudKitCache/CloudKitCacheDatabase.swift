@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: Apache-2.0
+import CloudKit
+import Foundation
+
+/// Explicit semantic choice despite familiar SDK signature shapes.
+public enum CloudKitCacheDatabaseMode: Sendable {
+    /// Reads effective cached values; save returns durable local acceptance,
+    /// not a server record. Returned CKRecords carry no server change tag.
+    case localFirst
+    /// Reads authoritative remote records and only returns server-confirmed
+    /// single-record conditional saves. No offline queue or replay.
+    case remoteConfirmed
+}
+
+public enum DatabaseRecordStatus: Equatable, Sendable {
+    case fresh(verifiedAt: Date)
+    case stale(verifiedAt: Date)
+    case pending(revision: UUID, state: PendingState)
+    case notCached
+}
+
+/// Source-compatible async subset of CKDatabase for caller dependency
+/// injection. No subclassing/interception of the system CloudKit SDK.
+public actor CloudKitCacheDatabase {
+    public nonisolated let databaseScope: CKDatabase.Scope = .private
+    public nonisolated let mode: CloudKitCacheDatabaseMode
+    private let cache: CloudKitCache
+    private let session: CacheSession
+    private var closed = false
+
+    /// A weak object witness marks a complete record issued by this facade,
+    /// including its optimistic local revision. Mutable copies from elsewhere
+    /// are not assumed complete or silently accepted as existing updates.
+    private final class Witness {
+        weak var object: CKRecord?
+        let id: RecordID
+        let type: String
+        let expectation: LocalSaveExpectation?
+        init(_ object: CKRecord, expectation: LocalSaveExpectation?) {
+            self.object = object
+            self.id = RecordID(object.recordID); self.type = object.recordType
+            self.expectation = expectation
+        }
+    }
+    private var witnesses: [ObjectIdentifier: Witness] = [:]
+
+    public init(cache: CloudKitCache, session: CacheSession, mode: CloudKitCacheDatabaseMode) {
+        self.cache = cache; self.session = session; self.mode = mode
+    }
+
+    public static func connect(cache: CloudKitCache, expectedScope: CacheScope,
+                               mode: CloudKitCacheDatabaseMode) async throws -> CloudKitCacheDatabase {
+        let session = try await cache.activate(expected: expectedScope)
+        return .init(cache: cache, session: session, mode: mode)
+    }
+
+    /// Explicit signed-environment and scope configuration remains mandatory.
+    /// Choose a durable, sandbox-protected owner-only file for either mode.
+    public static func connect(fileURL: URL, container: CKContainer, zoneID: CKRecordZone.ID,
+                               expectedScope: CacheScope, mode: CloudKitCacheDatabaseMode,
+                               verifiedEnvironment: @escaping @Sendable () throws -> CloudEnvironment) async throws -> CloudKitCacheDatabase {
+        let backend = NativeCloudKitWriteBackend(container: container, zoneID: zoneID, verifiedEnvironment: verifiedEnvironment)
+        let cache = try CloudKitCache(fileURL: fileURL, backend: backend, writeMode: .enabled)
+        return try await connect(cache: cache, expectedScope: expectedScope, mode: mode)
+    }
+
+    public func deactivate() async {
+        closed = true
+        witnesses.removeAll()
+        await cache.deactivate()
+    }
+
+    private func checkOpen() throws { guard !closed else { throw CacheError.unverifiedScope } }
+
+    private func checkLease() async throws {
+        try checkOpen()
+        _ = try await cache.localWriteStatus(session: session)
+        try checkOpen()
+    }
+
+    private func remember(_ record: CKRecord, expectation: LocalSaveExpectation?) {
+        witnesses = witnesses.filter { $0.value.object != nil }
+        if witnesses.count >= 256, let first = witnesses.keys.first { witnesses.removeValue(forKey: first) }
+        witnesses[ObjectIdentifier(record)] = Witness(record, expectation: expectation)
+    }
+
+    private func expectation(for record: CKRecord) throws -> LocalSaveExpectation {
+        let key = ObjectIdentifier(record)
+        if let witness = witnesses[key], witness.object === record {
+            guard witness.id == RecordID(record.recordID), sameBytes(witness.type, record.recordType),
+                  let expectation = witness.expectation else { throw CacheError.unverifiedWriteBase }
+            return expectation
+        }
+        // An unrelated SDK record may be a desiredKeys projection. We cannot
+        // attest its completeness. Only a brand-new unversioned value may
+        // enter the exact-absence creation path; existing values must be
+        // issued by a full facade read.
+        guard record.recordChangeTag == nil else { throw CacheError.unverifiedWriteBase }
+        return .absent
+    }
+
+    private func unversioned(_ draft: RecordDraft, expectation: LocalSaveExpectation?) throws -> CKRecord {
+        let result = try NativeCloudKitWriteBackend.materialize(
+            .init(revision: UUID(), draft: draft, base: .confirmedAbsent), scope: session.scope)
+        // This object carries user fields, not a fabricated server version.
+        remember(result, expectation: expectation)
+        return result
+    }
+
+    private func authoritative(_ snapshot: RecordSnapshot) throws -> CKRecord {
+        guard let tag = snapshot.changeTag, snapshot.systemFields != nil else { throw CacheError.unverifiableSystemFields }
+        do {
+            let result = try NativeCloudKitWriteBackend.materialize(.init(revision: UUID(),
+                draft: .init(snapshot: snapshot), base: .existing(snapshot)), scope: session.scope)
+            guard let actual = result.recordChangeTag, sameBytes(actual, tag) else { throw CacheError.unverifiableSystemFields }
+            remember(result, expectation: .confirmed(changeTag: tag))
+            return result
+        } catch { throw CacheError.unverifiableSystemFields }
+    }
+
+    private func localValue(_ value: LocalRecord) throws -> CKRecord {
+        switch value {
+        case .pending(let pending):
+            return try unversioned(pending.draft, expectation: .pending(revision: pending.revision))
+        case .confirmed(.hit(let record)), .confirmed(.stale(let record)):
+            return try unversioned(.init(snapshot: record.snapshot),
+                expectation: record.snapshot.changeTag.map { .confirmed(changeTag: $0) })
+        case .confirmed(.miss): throw CacheError.cacheMiss
+        }
+    }
+
+    private func actualUnknownItem() -> NSError {
+        // Only used after this exact ID received an authoritative not-found
+        // response. A local cache miss is a distinct CacheError.cacheMiss.
+        NSError(domain: CKErrorDomain, code: CKError.Code.unknownItem.rawValue)
+    }
+
+    public func record(for recordID: CKRecord.ID) async throws -> CKRecord {
+        try checkOpen()
+        let id = RecordID(recordID)
+        try id.validate(in: session.scope)
+        switch mode {
+        case .localFirst:
+            let value = try await cache.record(id: id, session: session)
+            try await checkLease()
+            return try localValue(value)
+        case .remoteConfirmed:
+            let value = try await cache.refresh(id: id, session: session)
+            try await checkLease()
+            switch value {
+            case .record(let record): return try authoritative(record.snapshot)
+            case .confirmedMissing: throw actualUnknownItem()
+            }
+        }
+    }
+
+    /// Familiar async spelling; modern CKDatabase's actual method is record(for:).
+    public func fetch(withRecordID recordID: CKRecord.ID) async throws -> CKRecord {
+        try await record(for: recordID)
+    }
+
+    /// Explicit exact-ID round-trip; in local-first mode it refreshes the
+    /// confirmed replica then returns the effective projection. An observed
+    /// absence authorizes one future new-record save in this same lease.
+    public func refreshRecord(for recordID: CKRecord.ID) async throws -> CKRecord {
+        try checkOpen()
+        if mode == .remoteConfirmed { return try await record(for: recordID) }
+        let result = try await cache.refresh(id: RecordID(recordID), session: session)
+        let local = try await cache.record(id: RecordID(recordID), session: session)
+        try await checkLease()
+        if result == .confirmedMissing, local == .confirmed(.miss) { throw actualUnknownItem() }
+        return try localValue(local)
+    }
+
+    public func records(for ids: [CKRecord.ID], desiredKeys: [CKRecord.FieldKey]? = nil) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
+        // A projection (including [] metadata-only) cannot be asserted to be
+        // a complete absolute value. Reject before doing any read.
+        guard desiredKeys == nil else { throw CacheError.notImplemented }
+        try checkOpen()
+        guard ids.count <= CloudKitCache.maximumBatch else { throw CacheError.limitExceeded }
+        var distinct = Set<RecordID>()
+        for id in ids {
+            let record = RecordID(id)
+            try record.validate(in: session.scope)
+            guard distinct.insert(record).inserted else { throw CacheError.duplicateIdentifier }
+        }
+        var results: [CKRecord.ID: Result<CKRecord, Error>] = [:]
+        for id in ids {
+            try Task.checkCancellation()
+            do { results[id] = .success(try await record(for: id)) }
+            catch { results[id] = .failure(error) }
+        }
+        // Never return an earlier old-account result after a lease switch.
+        try await checkLease()
+        return results
+    }
+
+    public func save(_ record: CKRecord) async throws -> CKRecord {
+        try checkOpen()
+        let expectation = try expectation(for: record)
+        let draft = RecordDraft(snapshot: try RecordSnapshot(cloudKitRecord: record, completeness: .complete))
+        try draft.validate(in: session.scope)
+        switch mode {
+        case .localFirst:
+            let receipt = try await cache.save(draft, completeness: .complete, expectation: expectation, session: session)
+            try await checkLease()
+            // Update the original object's witness too, if the app ignores
+            // the return value and edits the same mutable instance again.
+            let witness = LocalSaveExpectation.pending(revision: receipt.revision)
+            remember(record, expectation: witness)
+            return try unversioned(draft, expectation: witness)
+        case .remoteConfirmed:
+            let snapshot = try await cache.saveRemoteConfirmed(draft, completeness: .complete,
+                                                                expectation: expectation, session: session)
+            try await checkLease()
+            // Server response must have genuine reconstructible metadata. If
+            // materialization fails the network outcome isn't safely usable;
+            // don't fabricate a returned CKRecord or automatically retry.
+            let saved: CKRecord
+            do { saved = try authoritative(snapshot) }
+            catch { throw CacheError.unconfirmedRemoteWrite }
+            // Strict callers must use the returned genuine server record;
+            // the original mutable SDK object still has its old change tag.
+            return saved
+        }
+    }
+
+    public func modifyRecords(saving recordsToSave: [CKRecord], deleting recordIDsToDelete: [CKRecord.ID],
+                              savePolicy: CKModifyRecordsOperation.RecordSavePolicy = .ifServerRecordUnchanged,
+                              atomically: Bool = true) async throws -> (saveResults: [CKRecord.ID: Result<CKRecord, Error>], deleteResults: [CKRecord.ID: Result<Void, Error>]) {
+        // Guard the ENTIRE operation before any side effect. Do not split a
+        // multi-record transaction, ignore a save policy or queue a delete.
+        guard recordsToSave.count == 1, recordIDsToDelete.isEmpty, savePolicy == .ifServerRecordUnchanged, atomically
+        else { throw CacheError.notImplemented }
+        let record = recordsToSave[0]
+        let saved = try await save(record)
+        return ([record.recordID: .success(saved)], [:])
+    }
+
+    public func syncStatus(for recordID: CKRecord.ID) async throws -> DatabaseRecordStatus {
+        try checkOpen()
+        let local = try await cache.record(id: RecordID(recordID), session: session)
+        try await checkLease()
+        switch local {
+        case .pending(let value): return .pending(revision: value.revision, state: value.state)
+        case .confirmed(.hit(let value)): return .fresh(verifiedAt: value.verifiedAt)
+        case .confirmed(.stale(let value)): return .stale(verifiedAt: value.verifiedAt)
+        case .confirmed(.miss): return .notCached
+        }
+    }
+
+    public func syncStatus() async throws -> LocalWriteStatus {
+        try checkOpen()
+        return try await cache.localWriteStatus(session: session)
+    }
+
+    public func events() async throws -> AsyncStream<CacheEvent> {
+        try checkOpen()
+        return try await cache.events(session: session)
+    }
+
+    public func synchronize(maxMutations: Int = 10, maxPages: Int = 4, pageLimit: Int = CloudKitCache.maximumBatch) async throws -> LocalSyncResult {
+        guard mode == .localFirst else { throw CacheError.notImplemented }
+        try checkOpen()
+        return try await cache.synchronize(session: session, maxMutations: maxMutations, maxPages: maxPages, pageLimit: pageLimit)
+    }
+
+    public func setAutomaticSynchronization(_ enabled: Bool) async throws {
+        guard mode == .localFirst else { throw CacheError.notImplemented }
+        try checkOpen()
+        try await cache.setAutomaticSynchronization(enabled, session: session)
+    }
+
+    public func notifySynchronizationOpportunity() async throws {
+        guard mode == .localFirst else { throw CacheError.notImplemented }
+        try checkOpen(); try await cache.notifySynchronizationOpportunity(session: session)
+    }
+
+    // MARK: Remaining SDK-shaped subset, explicitly not implemented.
+    // No implicit native passthrough, schema/zone/subscription changes or
+    // invented cursor/remote query result. These always fail before effects.
+
+    public func deleteRecord(withID recordID: CKRecord.ID) async throws -> CKRecord.ID { throw CacheError.notImplemented }
+
+    public func records(matching query: CKQuery, inZoneWith zoneID: CKRecordZone.ID? = nil,
+                        desiredKeys: [CKRecord.FieldKey]? = nil,
+                        resultsLimit: Int = CKQueryOperation.maximumResults) async throws ->
+        (matchResults: [(CKRecord.ID, Result<CKRecord, Error>)], queryCursor: CKQueryOperation.Cursor?) {
+        throw CacheError.notImplemented
+    }
+
+    public func records(continuingMatchFrom queryCursor: CKQueryOperation.Cursor,
+                        desiredKeys: [CKRecord.FieldKey]? = nil,
+                        resultsLimit: Int = CKQueryOperation.maximumResults) async throws ->
+        (matchResults: [(CKRecord.ID, Result<CKRecord, Error>)], queryCursor: CKQueryOperation.Cursor?) {
+        throw CacheError.notImplemented
+    }
+
+    public func recordZoneChanges(inZoneWith zoneID: CKRecordZone.ID, since changeToken: CKServerChangeToken?,
+                                  desiredKeys: [CKRecord.FieldKey]? = nil, resultsLimit: Int? = nil) async throws ->
+        (modificationResultsByID: [CKRecord.ID: Result<CKDatabase.RecordZoneChange.Modification, Error>],
+         deletions: [CKDatabase.RecordZoneChange.Deletion], changeToken: CKServerChangeToken, moreComing: Bool) {
+        throw CacheError.notImplemented
+    }
+
+    public func recordZone(for zoneID: CKRecordZone.ID) async throws -> CKRecordZone { throw CacheError.notImplemented }
+    public func save(_ zone: CKRecordZone) async throws -> CKRecordZone { throw CacheError.notImplemented }
+    public func deleteRecordZone(withID zoneID: CKRecordZone.ID) async throws -> CKRecordZone.ID { throw CacheError.notImplemented }
+    public func subscription(for subscriptionID: CKSubscription.ID) async throws -> CKSubscription { throw CacheError.notImplemented }
+    public func save(_ subscription: CKSubscription) async throws -> CKSubscription { throw CacheError.notImplemented }
+    public func deleteSubscription(withID subscriptionID: CKSubscription.ID) async throws -> CKSubscription.ID { throw CacheError.notImplemented }
+}

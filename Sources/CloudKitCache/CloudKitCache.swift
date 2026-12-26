@@ -18,6 +18,7 @@ public actor CloudKitCache {
     // An old worker retains its lock until its suspended call exits, even
     // after scope revocation. New account writes may queue locally meanwhile.
     private var syncWorker: UUID?
+    private var strictRemoteWorker: UUID?
     private var automaticSession: CacheSession?
     private var automaticTask: Task<Void, Never>?
     private var automaticTaskID: UUID?
@@ -357,11 +358,12 @@ public actor CloudKitCache {
     /// value and handle pending/conflict status. Existing base or exact-ID
     /// absence is required; a cache miss alone is never creation permission.
     public func save(_ draft: RecordDraft, completeness: RecordCompleteness,
-                     session: CacheSession) throws -> SaveReceipt {
+                     expectation: LocalSaveExpectation? = nil, session: CacheSession) throws -> SaveReceipt {
         try verify(session); _ = try writeBackend()
+        guard strictRemoteWorker == nil else { throw CacheError.refreshInProgress }
         guard completeness == .complete else { throw CacheError.incompleteRecord }
         try draft.validate(in: session.scope)
-        let receipt = try store.enqueue(scope: session.scope, draft: draft, confirmedAbsent: absenceProofs.contains(draft.id))
+        let receipt = try store.enqueue(scope: session.scope, draft: draft, confirmedAbsent: absenceProofs.contains(draft.id), expectation: expectation)
         absenceProofs.remove(draft.id)
         publish(.recordsChanged, session: session)
         scheduleAutomatic(session: session)
@@ -378,6 +380,63 @@ public actor CloudKitCache {
         try store.discardPending(scope: session.scope, id: id, expectedLatest: expectedLatestRevision)
         absenceProofs.remove(id)
         publish(.recordsChanged, session: session)
+    }
+
+    /// Online-only single-record conditional save for the strict SDK facade.
+    /// It never queues or automatically retries an unknown remote outcome.
+    /// A pending outbox would make strict semantics ambiguous, so reject it.
+    /// The same worker fence prevents overlap with local queue synchronization.
+    public func saveRemoteConfirmed(_ draft: RecordDraft, completeness: RecordCompleteness,
+                                    expectation: LocalSaveExpectation, session: CacheSession) async throws -> RecordSnapshot {
+        try verify(session); let writer = try writeBackend()
+        guard completeness == .complete else { throw CacheError.incompleteRecord }
+        try draft.validate(in: session.scope)
+        guard syncWorker == nil, refreshing == nil else { throw CacheError.refreshInProgress }
+        guard try store.pendingCounts(scope: session.scope).count == 0 else { throw CacheError.pendingWork }
+        if case .pending = expectation { throw CacheError.pendingWork }
+        try store.checkExpectation(scope: session.scope, id: draft.id, expectation: expectation, absent: absenceProofs.contains(draft.id))
+        let worker = UUID()
+        syncWorker = worker; strictRemoteWorker = worker
+        defer {
+            if syncWorker == worker { syncWorker = nil; publish(.statusChanged, session: session) }
+            if strictRemoteWorker == worker { strictRemoteWorker = nil }
+        }
+        try await verifyRemotely(session)
+        let observed = try await writer.fetchRecord(id: draft.id, scope: session.scope)
+        try await verifyRemotely(session); try Task.checkCancellation()
+        guard try store.pendingCounts(scope: session.scope).count == 0 else { throw CacheError.pendingWork }
+        try store.checkExpectation(scope: session.scope, id: draft.id, expectation: expectation, absent: absenceProofs.contains(draft.id))
+        let base: SaveBase
+        switch (expectation, observed) {
+        case (.absent, .confirmedMissing(let id)):
+            guard id == draft.id else { throw CacheError.invalidRecord }
+            base = .confirmedAbsent
+        case (.confirmed(let tag), .record(let current)):
+            guard current.completeness == .complete, current.snapshot.id == draft.id,
+                  sameBytes(current.snapshot.recordType, draft.recordType),
+                  let version = current.snapshot.changeTag, sameBytes(version, tag) else { throw CacheError.writeConflict }
+            try current.snapshot.validate(in: session.scope)
+            base = .existing(current.snapshot)
+        default: throw CacheError.writeConflict
+        }
+        // Invalidate only the disposable replica before the one network
+        // attempt, so crash/unknown result cannot masquerade as a fresh record.
+        try store.apply(scope: session.scope, saved: [], deleted: [draft.id], verifiedAt: clock())
+        absenceProofs.remove(draft.id)
+        publish(.recordsChanged, session: session)
+        try Task.checkCancellation()
+        let confirmation = try await writer.saveRecord(.init(revision: UUID(), draft: draft, base: base), scope: session.scope)
+        try await verifyRemotely(session); try Task.checkCancellation()
+        let advanced: Bool
+        if case .existing(let original) = base, let before = original.changeTag, let after = confirmation.snapshot.changeTag {
+            advanced = !sameBytes(before, after)
+        } else { advanced = confirmation.snapshot.changeTag != nil }
+        guard confirmation.completeness == .complete, draft.matches(confirmation.snapshot), advanced else {
+            throw CacheError.unconfirmedRemoteWrite
+        }
+        try apply(saved: [confirmation], deleted: [], session: session)
+        publish(.recordsChanged, session: session)
+        return confirmation.snapshot
     }
 
     private enum Reconciliation {
