@@ -22,7 +22,8 @@ public enum CloudKitReadPolicy: Sendable {
 }
 
 public enum CloudKitWritePolicy: Sendable {
-    /// Durable local acceptance of a single absolute save; sync separately.
+    /// Durable local acceptance; sync separately. Save-only groups additionally
+    /// require explicit atomicWriteBackGroups opt-in.
     case writeBack
     /// Online conditional save and actual server acknowledgement.
     case writeThrough
@@ -30,9 +31,38 @@ public enum CloudKitWritePolicy: Sendable {
 
 public enum OnlineAtomicOperations: Sendable {
     case disabled
-    /// In writeBack mode, groups/delete require a live native server ACK.
-    /// They are never enqueued, even if connectivity is absent.
+    /// In writeBack mode, online groups/delete require a live native server
+    /// ACK. Explicitly enabled save-only grouped writeBack takes precedence;
+    /// mixed/hard deletion is never enqueued.
     case allowed
+}
+
+/// Explicit opt-in for save-only multi-record local acceptance in writeBack
+/// mode. Existing onlineAtomicOperations behavior is unchanged when disabled.
+public enum AtomicWriteBackGroups: Sendable {
+    case disabled
+    case enabled
+}
+
+/// Stable identity of a locally admitted group, not a server acknowledgment.
+/// Scope binding is opaque; a different verified account cannot inspect it.
+public struct LocalAtomicGroupReceipt: Equatable, Sendable {
+    public let groupID: UUID
+    public let memberRevisions: [RecordID: UUID]
+    let scopeKey: String
+    let lease: UUID
+}
+
+public enum LocalAtomicGroupStatus: Equatable, Sendable {
+    case pending(state: PendingState, memberFailures: [RecordID: GroupMemberFailure])
+    /// No matching pending group. Not a server ACK or historical result.
+    case notPending
+}
+
+public struct LocalAtomicGroupAcceptance: Sendable {
+    public let receipt: LocalAtomicGroupReceipt
+    /// All records are unversioned local values, never a native server ACK.
+    public let records: [CKRecord.ID: CKRecord]
 }
 
 public enum DatabaseRecordStatus: Equatable, Sendable {
@@ -49,6 +79,7 @@ public actor CloudKitCacheDatabase {
     public nonisolated let mode: CloudKitCacheDatabaseMode
     public nonisolated let readPolicy: CloudKitReadPolicy
     public nonisolated let writePolicy: CloudKitWritePolicy
+    public nonisolated let atomicWriteBackGroups: AtomicWriteBackGroups
     private nonisolated let onlineAtomicOperations: OnlineAtomicOperations
     private let cache: CloudKitCache
     private let session: CacheSession
@@ -76,12 +107,15 @@ public actor CloudKitCacheDatabase {
         self.readPolicy = mode == .localFirst ? .cacheOnly : .remoteConfirmed
         self.writePolicy = mode == .localFirst ? .writeBack : .writeThrough
         self.onlineAtomicOperations = .disabled
+        self.atomicWriteBackGroups = .disabled
     }
 
     public init(cache: CloudKitCache, session: CacheSession, readPolicy: CloudKitReadPolicy = .cacheOnly,
-                writePolicy: CloudKitWritePolicy, onlineAtomicOperations: OnlineAtomicOperations = .disabled) {
+                writePolicy: CloudKitWritePolicy, onlineAtomicOperations: OnlineAtomicOperations = .disabled,
+                atomicWriteBackGroups: AtomicWriteBackGroups = .disabled) {
         self.cache = cache; self.session = session; self.readPolicy = readPolicy
         self.writePolicy = writePolicy; self.onlineAtomicOperations = onlineAtomicOperations
+        self.atomicWriteBackGroups = atomicWriteBackGroups
         // Legacy mode is retained as a compatibility shorthand; use the
         // individual policies for new integrations.
         self.mode = writePolicy == .writeBack ? .localFirst : .remoteConfirmed
@@ -90,10 +124,14 @@ public actor CloudKitCacheDatabase {
     public static func connect(cache: CloudKitCache, expectedScope: CacheScope,
                                readPolicy: CloudKitReadPolicy = .cacheOnly,
                                writePolicy: CloudKitWritePolicy,
-                               onlineAtomicOperations: OnlineAtomicOperations = .disabled) async throws -> CloudKitCacheDatabase {
+                               onlineAtomicOperations: OnlineAtomicOperations = .disabled,
+                               atomicWriteBackGroups: AtomicWriteBackGroups = .disabled) async throws -> CloudKitCacheDatabase {
+        guard atomicWriteBackGroups == .disabled || writePolicy == .writeBack else { throw CacheError.notImplemented }
+        if atomicWriteBackGroups == .enabled { try cache.requireAtomicWriteBackGroups() }
         let session = try await cache.activate(expected: expectedScope)
         return .init(cache: cache, session: session, readPolicy: readPolicy,
-                     writePolicy: writePolicy, onlineAtomicOperations: onlineAtomicOperations)
+                     writePolicy: writePolicy, onlineAtomicOperations: onlineAtomicOperations,
+                     atomicWriteBackGroups: atomicWriteBackGroups)
     }
 
     public static func connect(cache: CloudKitCache, expectedScope: CacheScope,
@@ -116,12 +154,15 @@ public actor CloudKitCacheDatabase {
     public static func connect(fileURL: URL, container: CKContainer, zoneID: CKRecordZone.ID,
                                expectedScope: CacheScope, readPolicy: CloudKitReadPolicy = .cacheOnly,
                                writePolicy: CloudKitWritePolicy, onlineAtomicOperations: OnlineAtomicOperations = .disabled,
+                               atomicWriteBackGroups: AtomicWriteBackGroups = .disabled,
                                verifiedEnvironment: @escaping @Sendable () throws -> CloudEnvironment) async throws -> CloudKitCacheDatabase {
+        guard atomicWriteBackGroups == .disabled || writePolicy == .writeBack else { throw CacheError.notImplemented }
         let backend = NativeCloudKitWriteBackend(container: container, zoneID: zoneID, verifiedEnvironment: verifiedEnvironment)
         let cache = try CloudKitCache(fileURL: fileURL, backend: backend, writeMode: .enabled,
-                            exclusiveOwner: writePolicy == .writeThrough || onlineAtomicOperations == .allowed)
+                            exclusiveOwner: writePolicy == .writeThrough || onlineAtomicOperations == .allowed || atomicWriteBackGroups == .enabled)
         return try await connect(cache: cache, expectedScope: expectedScope, readPolicy: readPolicy,
-                                 writePolicy: writePolicy, onlineAtomicOperations: onlineAtomicOperations)
+                                 writePolicy: writePolicy, onlineAtomicOperations: onlineAtomicOperations,
+                                 atomicWriteBackGroups: atomicWriteBackGroups)
     }
 
     public func deactivate() async {
@@ -140,9 +181,21 @@ public actor CloudKitCacheDatabase {
     }
 
     private func remember(_ record: CKRecord, expectation: LocalSaveExpectation?) {
-        witnesses = witnesses.filter { $0.value.object != nil }
-        if witnesses.count >= 256, let first = witnesses.keys.first { witnesses.removeValue(forKey: first) }
-        witnesses[ObjectIdentifier(record)] = Witness(record, expectation: expectation)
+        rememberBatch([(record,expectation)])
+    }
+
+    /// Install every just-issued object as a unit. A bounded group result
+    /// cannot evict one of its own witnesses while registering later members.
+    /// Previously issued, still-live witnesses are evictable as before.
+    private func rememberBatch(_ values: [(CKRecord,LocalSaveExpectation?)]) {
+        var additions:[ObjectIdentifier:Witness]=[:]
+        for (record,expectation) in values {additions[ObjectIdentifier(record)]=Witness(record,expectation:expectation)}
+        witnesses=witnesses.filter{$0.value.object != nil && additions[$0.key]==nil}
+        // Each bounded batch contains <=100 records, or <=200 original+local
+        // group values; keep the hard cap even for unexpected internal input.
+        guard additions.count<=256 else {return}
+        while witnesses.count>256-additions.count,let old=witnesses.keys.first {witnesses.removeValue(forKey:old)}
+        witnesses.merge(additions){_,new in new}
     }
 
     private func expectation(for record: CKRecord) throws -> LocalSaveExpectation {
@@ -254,24 +307,120 @@ public actor CloudKitCacheDatabase {
         if readPolicy == .remoteConfirmed, cache.hasFullBatchTransport() {
             let batch = try await cache.fullRecords(for: ids.map(RecordID.init), session: session)
             try await checkLease()
-            for (id, value) in batch.results {
-                if case .success(let record) = value {
-                    let expectation: LocalSaveExpectation? = batch.writable.contains(RecordID(id))
-                        ? record.recordChangeTag.map { .confirmed(changeTag: $0) } : nil
-                    remember(record, expectation: expectation)
-                }
+            let issued:[(CKRecord,LocalSaveExpectation?)]=batch.results.compactMap { (id,value) in
+                guard case .success(let record)=value else {return nil}
+                let expectation:LocalSaveExpectation?=batch.writable.contains(RecordID(id)) ? record.recordChangeTag.map{.confirmed(changeTag:$0)} : nil
+                return (record,expectation)
             }
+            rememberBatch(issued)
             return batch.results
         }
         var results: [CKRecord.ID: Result<CKRecord, Error>] = [:]
+        var issued:[(CKRecord,LocalSaveExpectation?)]=[]
         for id in ids {
             try Task.checkCancellation()
-            do { results[id] = .success(try await record(for: id)) }
-            catch { results[id] = .failure(error) }
+            do {
+                let value=try await record(for:id);results[id] = .success(value)
+                let witness=witnesses[ObjectIdentifier(value)]
+                // Newly produced values have not yet escaped to the caller.
+                // Preserve the exact witness before a later read can evict it.
+                issued.append((value,witness?.object === value ? witness?.expectation : nil))
+            } catch { results[id] = .failure(error) }
         }
         // Never return an earlier old-account result after a lease switch.
         try await checkLease()
+        rememberBatch(issued)
         return results
+    }
+
+    /// Clone a complete value issued by THIS facade/lease without another
+    /// record fetch. A native genuine version is preserved when available;
+    /// pending or cached unversioned values remain unversioned. Arbitrary
+    /// archived, projected or foreign-facade records cannot import a witness.
+    public func editableCopy(of record: CKRecord) async throws -> CKRecord {
+        try checkOpen();try Task.checkCancellation()
+        let key=ObjectIdentifier(record)
+        guard let witness=witnesses[key], witness.object === record,
+              witness.id == RecordID(record.recordID), sameBytes(witness.type,record.recordType),
+              let expectation=witness.expectation else {throw CacheError.unverifiedWriteBase}
+        let snapshot=try RecordSnapshot(cloudKitRecord:record,completeness:.complete)
+        try snapshot.validate(in:session.scope)
+        try await checkLease();try Task.checkCancellation()
+        guard witnesses[key] === witness else {throw CacheError.staleLocalRevision}
+        if case .confirmed(let tag)=expectation, let actual=snapshot.changeTag {
+            guard sameBytes(actual,tag) else {throw CacheError.unverifiedWriteBase}
+            return try authoritative(snapshot)
+        }
+        return try unversioned(.init(snapshot:snapshot),expectation:expectation)
+    }
+
+    /// Optional application convenience for callers that want an exact local
+    /// group receipt. The SDK-shaped modifyRecords method uses this same path.
+    /// This method does not wait for or imply a remote atomic acknowledgment.
+    public func saveAtomicGroup(_ records: [CKRecord]) async throws -> LocalAtomicGroupAcceptance {
+        try checkOpen();try Task.checkCancellation()
+        guard writePolicy == .writeBack,atomicWriteBackGroups == .enabled else {throw CacheError.notImplemented}
+        try cache.requireAtomicWriteBackGroups()
+        guard (2...CloudKitCache.maximumBatch).contains(records.count) else {throw CacheError.limitExceeded}
+        var distinct=Set<RecordID>(),intents:[OnlineSaveIntent]=[],local:[CKRecord.ID:CKRecord]=[:]
+        // Prebuild all returned SDK-shaped local values before the durable
+        // transaction. No post-commit materialization failure can report a
+        // locally committed subset as failed; validation affects ALL members.
+        for record in records {
+            let id=RecordID(record.recordID);try id.validate(in:session.scope)
+            guard distinct.insert(id).inserted else {throw CacheError.duplicateIdentifier}
+            let expectation=try expectation(for:record)
+            let draft=RecordDraft(snapshot:try RecordSnapshot(cloudKitRecord:record,completeness:.complete));try draft.validate(in:session.scope)
+            intents.append(.init(draft:draft,expectation:expectation))
+            local[record.recordID]=try NativeCloudKitWriteBackend.materialize(.init(revision:UUID(),draft:draft,base:.confirmedAbsent),scope:session.scope)
+        }
+        try Task.checkCancellation()
+        let receipt=try await cache.stageAtomicGroup(saving:intents,session:session)
+        // Admission may have committed before a later account switch. Reject
+        // the stale response rather than expose old-account data; durable work
+        // remains scoped to that account. No blind retry is implied.
+        try await checkLease()
+        guard Set(receipt.revisions.keys)==distinct else {throw CacheError.corruptedStore}
+        var issued:[(CKRecord,LocalSaveExpectation?)]=[]
+        for record in records {
+            let id=RecordID(record.recordID)
+            guard let revision=receipt.revisions[id],let copy=local[record.recordID] else {throw CacheError.corruptedStore}
+            let expected=LocalSaveExpectation.pending(revision:revision)
+            issued.append((record,expected));issued.append((copy,expected))
+        }
+        rememberBatch(issued)
+        return .init(receipt:.init(groupID:receipt.groupID,memberRevisions:receipt.revisions,scopeKey:session.scope.storageKey,lease:session.generation),records:local)
+    }
+
+    /// Obtain an exact scoped receipt for an issued local pending SDK record
+    /// (including a result from modifyRecords). Nil is not a server ACK. A
+    /// new lease must obtain a new receipt from its own effective record.
+    public func pendingAtomicGroup(for record:CKRecord) async throws -> LocalAtomicGroupReceipt? {
+        try checkOpen();let key=ObjectIdentifier(record)
+        guard let witness=witnesses[key],witness.object === record,
+              witness.id==RecordID(record.recordID),sameBytes(witness.type,record.recordType),
+              case .pending(let revision)?=witness.expectation else {throw CacheError.unverifiedWriteBase}
+        let receipt=try await cache.atomicGroupReceipt(id:witness.id,revision:revision,session:session)
+        try await checkLease();guard witnesses[key] === witness else {throw CacheError.staleLocalRevision}
+        return receipt
+    }
+
+    /// Caller must obtain explicit user consent to discard the whole local
+    /// group's durable edits. This does NOT delete/undo anything on CloudKit.
+    /// Attempted/reconciling and non-leaf groups are never discarded. Resolve
+    /// dependent work from the tail first, using exact current-lease receipts.
+    public func discardAtomicGroup(_ receipt:LocalAtomicGroupReceipt) async throws {
+        try checkOpen();try Task.checkCancellation()
+        try await cache.discardAtomicGroup(receipt,session:session)
+        try await checkLease()
+    }
+
+    /// Inspect the exact durable pending group. A removed group carries no
+    /// durable history; notPending must not be interpreted as remote success.
+    public func syncStatus(for receipt: LocalAtomicGroupReceipt) async throws -> LocalAtomicGroupStatus {
+        try checkOpen()
+        let result=try await cache.atomicGroupStatus(receipt,session:session)
+        try await checkLease();return result
     }
 
     public func save(_ record: CKRecord) async throws -> CKRecord {
@@ -325,6 +474,10 @@ public actor CloudKitCacheDatabase {
            writePolicy == .writeBack || !atomicAvailable {
             let record = recordsToSave[0]
             return ([record.recordID: .success(try await save(record))], [:])
+        }
+        if writePolicy == .writeBack, atomicWriteBackGroups == .enabled, recordIDsToDelete.isEmpty {
+            let accepted = try await saveAtomicGroup(recordsToSave)
+            return (accepted.records.mapValues { .success($0) }, [:])
         }
         guard writePolicy == .writeThrough || onlineAtomicOperations == .allowed else { throw CacheError.notImplemented }
         try checkOpen()
@@ -397,9 +550,10 @@ public actor CloudKitCacheDatabase {
     // Queries never change the confirmed replica, absence proofs, outbox or
     // persisted zone token. A cursor is the genuine native returned object.
     private func rememberReadOnly<S: Sequence>(_ results: S) where S.Element == Result<CKRecord, Error> {
-        for result in results {
-            if case .success(let record) = result { remember(record, expectation: nil) }
-        }
+        rememberBatch(results.compactMap{result in
+            if case .success(let record)=result{return (record,nil)}
+            return nil
+        })
     }
 
     public func deleteRecord(withID recordID: CKRecord.ID) async throws -> CKRecord.ID {

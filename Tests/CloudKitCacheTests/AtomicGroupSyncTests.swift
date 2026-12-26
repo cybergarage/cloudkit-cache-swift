@@ -10,7 +10,7 @@ private actor GroupFixture: CloudAtomicWriteBackend {
     enum Mode: Sendable {case normal,failBeforeCommit,commitThenLoseReply,definiteRejection,malformedReply,holdAfterCommit}
     enum Failure: Error {case offline,lostReply,unexpectedSingleton}
     var scope:CacheScope,rows:[RecordID:RecordSnapshot]=[:],mode:Mode = .normal
-    var calls:[[RecordSaveRequest]]=[],singletonCalls=0,atomicCapability=true
+    var calls:[[RecordSaveRequest]]=[],singletonCalls=0,fetchCount=0,atomicCapability=true
     var singletonLoseReply=false
     var continuation:CheckedContinuation<Void,Never>?
     init(_ scope:CacheScope){self.scope=scope}
@@ -22,10 +22,12 @@ private actor GroupFixture: CloudAtomicWriteBackend {
     func setSingletonLoseReply(_ value:Bool){singletonLoseReply=value}
     func log()->[[RecordSaveRequest]]{calls}
     func singleCount()->Int{singletonCalls}
+    func fetched()->Int{fetchCount}
     func remote(_ id:RecordID)->RecordSnapshot?{rows[id]}
     func entered()->Bool{continuation != nil}
     func resume(){continuation?.resume();continuation=nil}
     func fetchRecord(id:RecordID,scope:CacheScope) async throws -> BackendRecord {
+        fetchCount+=1
         guard self.scope==scope else {throw Failure.offline}
         if let row=rows[id]{return .record(.init(snapshot:row,completeness:.complete))}
         return .confirmedMissing(id)
@@ -291,6 +293,140 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
         let evidence=try await cache.groupMemberFailures(groupID:receipt.groupID,session:session)
         XCTAssertEqual(evidence?[try XCTUnwrap(receipt.revisions[a])],.conflict(.conditionalSaveRejected))
         XCTAssertEqual(evidence?[try XCTUnwrap(receipt.revisions[b])],.abortedPeer)
+    }
+
+    func testSDKGroupedWriteBackOptInLocalAcceptanceAndExactReceiptStatus()async throws {
+        let s=try scope(),p=id("fence",s),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+        for id in [p,a,b]{await fake.seed(row(id,0))}
+        let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[p,a,b])
+        let legacy=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack)
+        let lp=try await legacy.record(for:p.cloudKitID),la=try await legacy.record(for:a.cloudKitID)
+        do{_=try await legacy.modifyRecords(saving:[lp,la],deleting:[]);XCTFail("legacy unexpectedly admitted group")}catch{XCTAssertEqual(error as? CacheError,.notImplemented)}
+        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,onlineAtomicOperations:.allowed,atomicWriteBackGroups:.enabled)
+        let original=try await db.record(for:a.cloudKitID),pValue=try await db.record(for:p.cloudKitID)
+        let before=await fake.fetched(),edit=try await db.editableCopy(of:original)
+        XCTAssertFalse(original === edit);XCTAssertNil(edit.recordChangeTag);edit["value"]=NSNumber(value:1)
+        let local=try await db.modifyRecords(saving:[pValue,edit],deleting:[],savePolicy:.ifServerRecordUnchanged,atomically:true)
+        XCTAssertEqual(local.saveResults.count,2);XCTAssertTrue(local.deleteResults.isEmpty)
+        let returned=try XCTUnwrap(local.saveResults[a.cloudKitID]?.get());XCTAssertNil(returned.recordChangeTag);XCTAssertEqual((returned["value"] as? NSNumber)?.int64Value,1)
+        let firstReceipt=try await db.pendingAtomicGroup(for:returned);XCTAssertEqual(firstReceipt?.memberRevisions.count,2)
+        XCTAssertEqual((original["value"] as? NSNumber)?.int64Value,0)
+        let calls=await fake.log(),fetch=await fake.fetched();XCTAssertTrue(calls.isEmpty);XCTAssertEqual(fetch,before)
+        let pNext=try await db.record(for:p.cloudKitID),bValue=try await db.record(for:b.cloudKitID);bValue["value"]=NSNumber(value:2)
+        let accepted=try await db.saveAtomicGroup([pNext,bValue]);XCTAssertEqual(accepted.receipt.memberRevisions.count,2);XCTAssertEqual(accepted.records.count,2)
+        for record in accepted.records.values {XCTAssertNil(record.recordChangeTag)}
+        let status=try await db.syncStatus(for:accepted.receipt);XCTAssertEqual(status,.pending(state:.queued,memberFailures:[:]))
+        do{_=try await db.deleteRecord(withID:b.cloudKitID);XCTFail("pending local group bypassed online delete guard")}catch{XCTAssertEqual(error as? CacheError,.pendingWork)}
+        let synced=try await db.synchronize();XCTAssertEqual(synced.acknowledged,4)
+        let noHistory=try await db.syncStatus(for:accepted.receipt);XCTAssertEqual(noHistory,.notPending)
+        let absentReceipt=try await db.pendingAtomicGroup(for:returned);XCTAssertNil(absentReceipt)
+        let logs=await fake.log();XCTAssertEqual(logs.count,2);XCTAssertEqual(logs[0].map(\.draft.id),[p,a]);XCTAssertEqual(logs[1].map(\.draft.id),[p,b])
+    }
+
+    func testSDKGroupInvalidMemberStaleCopyAndCancellationAreAllOrNothing()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),c=id("c",s),fake=GroupFixture(s)
+        await fake.seed(row(a,0));await fake.seed(row(b,0));let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[a,b])
+        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let aRecord=try await db.record(for:a.cloudKitID),bRecord=try await db.record(for:b.cloudKitID)
+        let staleCopy=try await db.editableCopy(of:aRecord);aRecord["value"]=NSNumber(value:1)
+        let arbitrary=CKRecord(recordType:"Example",recordID:c.cloudKitID);arbitrary["value"]=NSNumber(value:1)
+        do{_=try await db.editableCopy(of:arbitrary);XCTFail("arbitrary object imported witness")}catch{XCTAssertEqual(error as? CacheError,.unverifiedWriteBase)}
+        let foreignFacade=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        do{_=try await foreignFacade.editableCopy(of:bRecord);XCTFail("foreign facade imported witness")}catch{XCTAssertEqual(error as? CacheError,.unverifiedWriteBase)}
+        do{_=try await db.saveAtomicGroup([aRecord,arbitrary]);XCTFail("unverified absent accepted")}catch{XCTAssertEqual(error as? CacheError,.unverifiedWriteBase)}
+        do{_=try await db.saveAtomicGroup([aRecord,aRecord]);XCTFail("duplicate accepted")}catch{XCTAssertEqual(error as? CacheError,.duplicateIdentifier)}
+        let cancelled=Task{ withUnsafeCurrentTask{$0?.cancel()};return try await db.saveAtomicGroup([aRecord,bRecord]) }
+        do{_=try await cancelled.value;XCTFail("cancelled group accepted")}catch{XCTAssertTrue(error is CancellationError)}
+        let empty=try await db.syncStatus();XCTAssertEqual(empty.pendingRecords,0)
+        _=try await db.save(aRecord) // staleCopy now references an old local witness
+        bRecord["value"]=NSNumber(value:2)
+        do{_=try await db.saveAtomicGroup([staleCopy,bRecord]);XCTFail("stale member accepted")}catch{XCTAssertEqual(error as? CacheError,.staleLocalRevision)}
+        let current=try await db.syncStatus();XCTAssertEqual(current.pendingRecords,1)
+        let bLocal=try await db.record(for:b.cloudKitID);XCTAssertEqual((bLocal["value"] as? NSNumber)?.intValue,0)
+        let calls=await fake.log();XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testSDKGroupReceiptScopedConflictEvidenceAndNoForeignAccount()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+        await fake.seed(row(a,0));await fake.seed(row(b,0));let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[a,b])
+        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let aa=try await db.record(for:a.cloudKitID),bb=try await db.record(for:b.cloudKitID);aa["value"]=NSNumber(value:1);bb["value"]=NSNumber(value:2)
+        let accepted=try await db.saveAtomicGroup([aa,bb]);await fake.setMode(.definiteRejection);_=try await db.synchronize()
+        let value=try await db.syncStatus(for:accepted.receipt)
+        XCTAssertEqual(value,.pending(state:.conflict(.conditionalSaveRejected),memberFailures:[a:.conflict(.conditionalSaveRejected),b:.abortedPeer]))
+        let other=try scope("different");await db.deactivate();await fake.setScope(other)
+        let otherFacade=try await CloudKitCacheDatabase.connect(cache:cache,expectedScope:other,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        do{_=try await otherFacade.syncStatus(for:accepted.receipt);XCTFail("old receipt exposed across account")}catch{XCTAssertEqual(error as? CacheError,.invalidScope)}
+    }
+
+    func testConfigurationRequiresExclusiveWriteBackWithoutChangingLegacyOnlineDefaults()async throws {
+        let s=try scope(),fake=GroupFixture(s)
+        let shared=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:false)
+        do{_=try await CloudKitCacheDatabase.connect(cache:shared,expectedScope:s,writePolicy:.writeBack,atomicWriteBackGroups:.enabled);XCTFail("shared owner admitted grouped mode")}catch{XCTAssertEqual(error as? CacheError,.exclusiveOwnerRequired)}
+        let exclusive=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true)
+        do{_=try await CloudKitCacheDatabase.connect(cache:exclusive,expectedScope:s,writePolicy:.writeThrough,atomicWriteBackGroups:.enabled);XCTFail("writeThrough grouped opt-in accepted")}catch{XCTAssertEqual(error as? CacheError,.notImplemented)}
+    }
+
+    func testReceiptOnlyWholeDiscardRejectsDependentsAndOldLeaseThenResolvesTailFirst()async throws {
+        let s=try scope(),p=id("fence",s),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+        for id in [p,a,b]{await fake.seed(row(id,0))}
+        let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[p,a,b])
+        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let p1=try await db.record(for:p.cloudKitID),aValue=try await db.record(for:a.cloudKitID);aValue["value"]=NSNumber(value:1)
+        let first=try await db.saveAtomicGroup([p1,aValue])
+        let p2=try await db.record(for:p.cloudKitID),bValue=try await db.record(for:b.cloudKitID);bValue["value"]=NSNumber(value:2)
+        let second=try await db.saveAtomicGroup([p2,bValue])
+        do{try await db.discardAtomicGroup(first.receipt);XCTFail("discarded group with dependent")}catch{XCTAssertEqual(error as? CacheError,.pendingWork)}
+        do{try await cache.discardPending(id:p,expectedLatestRevision:try XCTUnwrap(second.receipt.memberRevisions[p]),session:session);XCTFail("split group")}catch{XCTAssertEqual(error as? CacheError,.pendingWork)}
+        await db.deactivate()
+        let fresh=try await CloudKitCacheDatabase.connect(cache:cache,expectedScope:s,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        do{try await fresh.discardAtomicGroup(second.receipt);XCTFail("old lease discarded group")}catch{XCTAssertEqual(error as? CacheError,.invalidScope)}
+        let effectiveB=try await fresh.record(for:b.cloudKitID),leaf=try await fresh.pendingAtomicGroup(for:effectiveB)
+        let currentLeaf=try XCTUnwrap(leaf);XCTAssertEqual(currentLeaf.groupID,second.receipt.groupID);XCTAssertEqual(currentLeaf.memberRevisions,second.receipt.memberRevisions)
+        try await fresh.discardAtomicGroup(currentLeaf)
+        let absent=try await fresh.syncStatus(for:currentLeaf);XCTAssertEqual(absent,.notPending)
+        let priorRecord=try await fresh.record(for:p.cloudKitID),renewed=try await fresh.pendingAtomicGroup(for:priorRecord)
+        let prior=try XCTUnwrap(renewed);XCTAssertEqual(prior.groupID,first.receipt.groupID)
+        try await fresh.discardAtomicGroup(prior)
+        let status=try await fresh.syncStatus();XCTAssertEqual(status.pendingRecords,0)
+        let calls=await fake.log(),remoteA=await fake.remote(a),remoteB=await fake.remote(b);XCTAssertTrue(calls.isEmpty);XCTAssertEqual(remoteA?.fields["value"],.integer(0));XCTAssertEqual(remoteB?.fields["value"],.integer(0))
+    }
+
+    func testDiscardCannotEraseReconcilingGroupAndNeverUndoesRemoteWrite()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+        await fake.seed(row(a,0));await fake.seed(row(b,0));let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[a,b])
+        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let aa=try await db.record(for:a.cloudKitID),bb=try await db.record(for:b.cloudKitID);aa["value"]=NSNumber(value:1);bb["value"]=NSNumber(value:2)
+        let accepted=try await db.saveAtomicGroup([aa,bb]);await fake.setMode(.commitThenLoseReply)
+        let interrupted=try await db.synchronize();XCTAssertEqual(interrupted.outcome,.deferred)
+        do{try await db.discardAtomicGroup(accepted.receipt);XCTFail("discarded uncertain group")}catch{XCTAssertEqual(error as? CacheError,.pendingWork)}
+        await fake.setMode(.normal);let conflict=try await db.synchronize();XCTAssertEqual(conflict.outcome,.conflicts)
+        try await db.discardAtomicGroup(accepted.receipt)
+        let status=try await db.syncStatus(for:accepted.receipt);XCTAssertEqual(status,.notPending)
+        let remoteA=await fake.remote(a),remoteB=await fake.remote(b),calls=await fake.log();XCTAssertEqual(calls.count,1);XCTAssertEqual(remoteA?.fields["value"],.integer(1));XCTAssertEqual(remoteB?.fields["value"],.integer(2))
+        // Local confirmed rows were invalidated; no false apparent rollback.
+        do{_=try await db.record(for:a.cloudKitID);XCTFail("stale confirmed replica exposed")}catch{XCTAssertEqual(error as? CacheError,.cacheMiss)}
+    }
+
+    func testBoundedWitnessRegistryKeepsAllNewBatchAndGroupResults()async throws {
+        let s=try scope(),ids=(0..<50).map{id("item-\($0)",s)},other=id("older",s),fake=GroupFixture(s)
+        for id in ids+[other]{await fake.seed(row(id,0))}
+        let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,ids+[other])
+        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        // Keep enough older issued objects alive to fill the weak registry.
+        var old:[CKRecord]=[]
+        for _ in 0..<256{old.append(try await db.record(for:other.cloudKitID))}
+        let batch=try await db.records(for:ids.map(\.cloudKitID))
+        let inputs=try ids.map{try XCTUnwrap(batch[$0.cloudKitID]?.get())}
+        for input in inputs{input["value"]=NSNumber(value:1)}
+        let accepted=try await db.saveAtomicGroup(inputs)
+        XCTAssertEqual(accepted.records.count,50)
+        for input in inputs {
+            let returned=try XCTUnwrap(accepted.records[input.recordID])
+            let originalReceipt=try await db.pendingAtomicGroup(for:input),copyReceipt=try await db.pendingAtomicGroup(for:returned)
+            XCTAssertEqual(originalReceipt,accepted.receipt);XCTAssertEqual(copyReceipt,accepted.receipt)
+        }
+        withExtendedLifetime(old){}
     }
 
 }

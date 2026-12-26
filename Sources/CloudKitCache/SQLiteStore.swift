@@ -689,6 +689,61 @@ final class SQLiteStore {
         return false
     }
 
+    func atomicGroupReceipt(scope:CacheScope,id:RecordID,revision:UUID,lease:UUID) throws -> LocalAtomicGroupReceipt? {
+        guard let group=try readGroups(scope:scope).first(where:{entry in
+            entry.group.members.count>1 && entry.group.members.contains{$0.mutation.draft.id==id && $0.mutation.revision==revision}
+        })?.group else {return nil}
+        let revisions=Dictionary(uniqueKeysWithValues:group.members.map{($0.mutation.draft.id,$0.mutation.revision)})
+        return .init(groupID:group.id,memberRevisions:revisions,scopeKey:scope.storageKey,lease:lease)
+    }
+
+    func atomicGroupStatus(scope:CacheScope,receipt:LocalAtomicGroupReceipt) throws -> LocalAtomicGroupStatus {
+        try atomicGroupStatus(groups:readGroups(scope:scope),receipt:receipt)
+    }
+
+    private func atomicGroupStatus(groups:[StoredGroup],receipt:LocalAtomicGroupReceipt) throws -> LocalAtomicGroupStatus {
+        var states:[UUID:PendingState]=[:]
+        for stored in groups {
+            let group=stored.group
+            var state=group.state
+            for member in group.members {
+                if case .after(let prior)=member.base,let previous=states[prior] {
+                    if case .conflict=previous {state=previous;break}
+                    if previous == .reconciling {state = .reconciling}
+                }
+            }
+            for member in group.members {states[member.mutation.revision]=state}
+            if group.id==receipt.groupID {
+                let revisions=Dictionary(uniqueKeysWithValues:group.members.map{($0.mutation.draft.id,$0.mutation.revision)})
+                guard group.members.count>1,revisions==receipt.memberRevisions else {throw CacheError.staleLocalRevision}
+                let failures=Dictionary(uniqueKeysWithValues:group.members.compactMap{member in
+                    group.memberFailures?[member.mutation.revision].map{(member.mutation.draft.id,$0)}
+                })
+                return .pending(state:state,memberFailures:failures)
+            }
+        }
+        return .notPending
+    }
+
+    func discardAtomicGroup(scope:CacheScope,receipt:LocalAtomicGroupReceipt) throws {
+        try transaction {
+            let groups=try readGroups(scope:scope)
+            guard let stored=groups.first(where:{$0.group.id==receipt.groupID}),
+                  case .pending(let state,_)=try atomicGroupStatus(groups:groups,receipt:receipt) else {throw CacheError.outboxChanged}
+            guard state != .reconciling,stored.group.state != .reconciling else {throw CacheError.pendingWork}
+            let own=Set(stored.group.members.map(\.mutation.revision))
+            // Never discard a predecessor of surviving local work; otherwise
+            // its dependent would lose the exact base revision. Remove leaf
+            // groups from the tail instead, only with explicit exact receipts.
+            guard !groups.contains(where:{other in other.sequence>stored.sequence && other.group.members.contains{member in
+                if case .after(let prior)=member.base {return own.contains(prior)};return false
+            }}) else {throw CacheError.pendingWork}
+            try removeGroup(scope:scope,stored:stored)
+            try applyRows(table:.records,scope:scope,saved:[],deleted:stored.group.members.map(\.mutation.draft.id),verifiedAt:.distantPast)
+            try resetCheckpointAfterDirectChange(scope:scope)
+        }
+    }
+
     func groupMemberFailures(scope:CacheScope,groupID:UUID) throws -> [UUID:GroupMemberFailure]? {
         try readGroups(scope:scope).first(where:{$0.group.id==groupID})?.group.memberFailures
     }
