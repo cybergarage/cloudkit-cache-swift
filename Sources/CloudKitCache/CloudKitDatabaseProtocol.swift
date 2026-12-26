@@ -27,4 +27,3 @@ public protocol CloudKitDatabaseProtocol: Sendable {
 }
 extension CKDatabase: CloudKitDatabaseProtocol {}
 extension CloudKitCacheDatabase: CloudKitDatabaseProtocol {}
-
