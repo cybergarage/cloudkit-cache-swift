@@ -347,5 +347,7 @@ final class OnlineQueryTests: XCTestCase {
         }
         let status = try await db.syncStatus(), sent = await fake.sendCount()
         XCTAssertEqual(status.pendingRecords,0); XCTAssertEqual(sent,1)
+        // Stop the opted-in automatic worker before the test fixture removes SQLite.
+        await db.deactivate()
     }
 }

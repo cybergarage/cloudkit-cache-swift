@@ -154,4 +154,40 @@ final class ProbeSafetyTests: XCTestCase {
         XCTAssertThrowsError(try dated.seedRecord(label:"a",zone:.init(zoneName:"OtherZone",ownerName:CKCurrentUserDefaultName)))
         XCTAssertThrowsError(try dated.seedRecord(label:"a",zone:.init(zoneName:plain.zoneName,ownerName:"other-owner")))
     }
+    func testAtomicCASRejectionRequiresExactAllFailedResults() throws {
+        let a = CKRecord.ID(recordName:"synthetic-a"), e = CKRecord.ID(recordName:"synthetic-e")
+        let stale = CKError(.serverRecordChanged), aborted = CKError(.batchRequestFailed)
+        let success = CKRecord(recordType:"Example",recordID:e)
+        XCTAssertNoThrow(try AtomicCASRejection.validate(saveResults:[a:.failure(stale),e:.failure(aborted)],
+                                                         deleteResults:[:],stale:a,other:e))
+        for (results, expected) in [
+            ([a:.failure(stale),e:.success(success)], ProbeFailure.atomicMixedResult),
+            ([a:.success(CKRecord(recordType:"Example",recordID:a)),e:.success(success)], .atomicUnexpectedSuccess),
+            ([a:.failure(stale)], .atomicMalformedResult),
+            ([a:.failure(stale),e:.failure(CKError(.networkFailure))], .atomicOtherRejection),
+            ([a:.failure(aborted),e:.failure(stale)], .atomicOtherRejection)
+        ] as [([CKRecord.ID:Result<CKRecord,Error>],ProbeFailure)] {
+            XCTAssertThrowsError(try AtomicCASRejection.validate(saveResults:results,deleteResults:[:],stale:a,other:e)) {
+                XCTAssertEqual($0 as? ProbeFailure,expected)
+            }
+        }
+        XCTAssertThrowsError(try AtomicCASRejection.validate(saveResults:[a:.failure(stale),e:.failure(aborted)],
+                                                             deleteResults:[e:.success(())],stale:a,other:e))
+    }
+
+    func testAtomicCASRejectionClassifiesNativeTopLevelErrors() throws {
+        let a = CKRecord.ID(recordName:"synthetic-a"), e = CKRecord.ID(recordName:"synthetic-e")
+        let stale = CKError(.serverRecordChanged), aborted = CKError(.batchRequestFailed)
+        func partial(_ errors: [AnyHashable:Error]) -> CKError {
+            CKError(.partialFailure,userInfo:[CKPartialErrorsByItemIDKey:errors])
+        }
+        XCTAssertNoThrow(try AtomicCASRejection.validate(thrown:stale,stale:a,other:e))
+        XCTAssertNoThrow(try AtomicCASRejection.validate(thrown:partial([a:stale,e:aborted]),stale:a,other:e))
+        XCTAssertNoThrow(try AtomicCASRejection.validate(thrown:partial([a:stale]),stale:a,other:e))
+        XCTAssertThrowsError(try AtomicCASRejection.validate(thrown:CKError(.networkFailure),stale:a,other:e))
+        XCTAssertThrowsError(try AtomicCASRejection.validate(thrown:partial([e:stale]),stale:a,other:e))
+        XCTAssertThrowsError(try AtomicCASRejection.validate(thrown:partial([a:stale,e:CKError(.networkFailure)]),stale:a,other:e))
+        XCTAssertThrowsError(try AtomicCASRejection.validate(thrown:partial([a:stale,"foreign":aborted]),stale:a,other:e))
+    }
+
 }
