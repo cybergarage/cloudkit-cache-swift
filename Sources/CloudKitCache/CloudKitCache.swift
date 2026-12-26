@@ -547,6 +547,27 @@ public actor CloudKitCache {
         return receipt
     }
 
+    /// Internal phase-2 grouped local admission. The public SDK-shaped facade
+    /// remains gated until the separate receipt/witness usability phase.
+    func stageAtomicGroup(saving intents:[OnlineSaveIntent],session:CacheSession) throws -> GroupSaveReceipt {
+        try verify(session)
+        guard writeMode == .enabled, backend is any CloudAtomicWriteBackend else {throw CacheError.notImplemented}
+        guard exclusiveOwner else {throw CacheError.exclusiveOwnerRequired}
+        guard strictRemoteWorker == nil else {throw CacheError.refreshInProgress}
+        let receipt = try store.enqueueGroup(scope:session.scope,intents:intents.map{
+            .init(draft:$0.draft,expectation:$0.expectation,confirmedAbsent:absenceProofs.contains($0.draft.id))
+        })
+        absenceProofs.subtract(receipt.revisions.keys)
+        publish(.recordsChanged,session:session)
+        scheduleAutomatic(session:session)
+        return receipt
+    }
+
+    // Scoped diagnostic foundation for the later public receipt/status API.
+    func groupMemberFailures(groupID:UUID,session:CacheSession) throws -> [UUID:GroupMemberFailure]? {
+        try verify(session);return try store.groupMemberFailures(scope:session.scope,groupID:groupID)
+    }
+
     /// The application must obtain explicit user consent to discard an
     /// unresolved local value. Never accepts a potentially in-flight head, and
     /// the caller must identify the exact latest revision being discarded.
@@ -803,6 +824,130 @@ public actor CloudKitCache {
         publish(.recordsChanged, session: session)
     }
 
+    private enum AtomicGroupSyncStep {
+        case acknowledged(Int)
+        case conflict(Int)
+        case deferred
+    }
+
+    private func persistGroupConflict(_ group:DurableWriteGroup,reason:WriteConflict,
+                                      failures:[UUID:GroupMemberFailure]?=nil,session:CacheSession) throws -> AtomicGroupSyncStep {
+        try verify(session)
+        try store.markGroupConflict(scope:session.scope,groupID:group.id,reason:reason,failures:failures,expected:group)
+        publish(.recordsChanged,session:session)
+        return .conflict(group.members.count)
+    }
+
+    /// Exact, complete original-base comparison. No shortcut for a member
+    /// whose desired value happens to match: it may be an unchanged CAS fence.
+    private func syncAtomicGroup(_ group:DurableWriteGroup,session:CacheSession) async throws -> AtomicGroupSyncStep {
+        guard group.members.count > 1,group.ready else {throw CacheError.corruptedStore}
+        guard exclusiveOwner else {throw CacheError.exclusiveOwnerRequired}
+        guard let transport=backend as? any CloudAtomicWriteBackend else {return .deferred}
+        try await verifyRemotely(session)
+        let atomic:Bool
+        do {atomic=try await transport.supportsAtomicWrites(scope:session.scope)}
+        catch {try await verifyRemotely(session);return .deferred}
+        try await verifyRemotely(session)
+        guard atomic else {return try persistGroupConflict(group,reason:.unsupportedBase,session:session)}
+        var requests:[RecordSaveRequest]=[], failures:[UUID:GroupMemberFailure]=[:]
+        var provenUnchangedMutation=false
+        for member in group.members {
+            let mutation=member.mutation,draft=mutation.draft
+            guard case .confirmed(let original)=member.base else {throw CacheError.corruptedStore}
+            try await verifyRemotely(session)
+            let remote:BackendRecord
+            do {remote=try await transport.fetchRecord(id:draft.id,scope:session.scope)}
+            catch {try await verifyRemotely(session);return .deferred}
+            try await verifyRemotely(session);try Task.checkCancellation()
+            switch (original,remote) {
+            case (.confirmedAbsent,.confirmedMissing(let id)):
+                guard id==draft.id else {throw CacheError.invalidRecord}
+                requests.append(.init(revision:mutation.revision,draft:draft,base:.confirmedAbsent))
+            case (.confirmedAbsent,.record(let current)):
+                guard current.completeness == .complete,current.snapshot.id==draft.id else {return .deferred}
+                try current.snapshot.validate(in:session.scope)
+                failures[mutation.revision] = .conflict(.recordAlreadyExists)
+            case (.existing,.confirmedMissing(let id)):
+                guard id==draft.id else {throw CacheError.invalidRecord}
+                failures[mutation.revision] = .conflict(.remoteDeleted)
+            case (.existing(let base),.record(let current)):
+                guard current.completeness == .complete,current.snapshot.id==draft.id else {return .deferred}
+                let snapshot=current.snapshot;try snapshot.validate(in:session.scope)
+                guard sameBytes(snapshot.recordType,draft.recordType),let oldTag=base.changeTag,
+                      let currentTag=snapshot.changeTag,sameBytes(oldTag,currentTag),RecordDraft(snapshot:base).matches(snapshot) else {
+                    failures[mutation.revision] = .conflict(.serverChanged);continue
+                }
+                // A value-changing existing member that demonstrably remains
+                // at its original version is evidence this atomic transaction
+                // did not commit. Do not rely on a no-op fence alone to prove
+                // an uncertain creation never committed and was later deleted.
+                if !draft.matches(base) {provenUnchangedMutation=true}
+                requests.append(.init(revision:mutation.revision,draft:draft,base:.existing(snapshot)))
+            }
+        }
+        try await verifyRemotely(session)
+        if !failures.isEmpty {
+            // Group-wide rejection. Record which members failed the preflight
+            // and which were never submitted, rather than claim partial work.
+            for member in group.members where failures[member.mutation.revision] == nil {failures[member.mutation.revision] = .abortedPeer}
+            let reason:WriteConflict = group.state == .reconciling ? .ambiguousGroupOutcome : .conditionalSaveRejected
+            return try persistGroupConflict(group,reason:reason,failures:failures,session:session)
+        }
+        guard requests.count == group.members.count else {throw CacheError.corruptedStore}
+        if group.state == .reconciling && !provenUnchangedMutation {
+            // Even equivalent current values are not proof of our exact
+            // operation's causal ACK. All-create absent is also ambiguous;
+            // never resurrect a record after uncertain creation/deletion.
+            return try persistGroupConflict(group,reason:.ambiguousGroupOutcome,session:session)
+        }
+        if group.attempts >= Self.maximumSendAttempts {return try persistGroupConflict(group,reason:.retryLimit,session:session)}
+        // Exact bounded request materialization; no writes or local attempted
+        // state until every member/base is supported. Count includes the
+        // actual verified preflight metadata, not just the admitted drafts.
+        let encoder=JSONEncoder();var encodedBytes=0
+        for request in requests {
+            let size=try encoder.encode(request.draft).count + encoder.encode(request.base).count
+            guard size <= SQLiteStore.maximumPayload - encodedBytes else {return try persistGroupConflict(group,reason:.unsupportedBase,session:session)}
+            encodedBytes += size
+        }
+        do {try transport.validatePrepared(saving:requests,deleting:[],scope:session.scope)}
+        catch {return try persistGroupConflict(group,reason:.unsupportedBase,session:session)}
+        try await verifyRemotely(session);try Task.checkCancellation()
+        let marked:[RecordSaveRequest]
+        do {marked=try store.markGroupAttempt(scope:session.scope,groupID:group.id,expected:group)}
+        catch CacheError.limitExceeded {return try persistGroupConflict(group,reason:.unsupportedBase,session:session)}
+        guard marked.map(\.revision)==requests.map(\.revision) else {throw CacheError.outboxChanged}
+        var attempted=group;attempted.state = .reconciling;attempted.attempts += 1
+        publish(.recordsChanged,session:session)
+        let outcome:AtomicGroupCommitResult
+        do {
+            try Task.checkCancellation()
+            outcome=try await transport.commitGroup(saving:requests,scope:session.scope)
+        } catch {
+            try await verifyRemotely(session)
+            // Unknown (including malformed native outcome). Attempted group
+            // remains durable. No automatic retry in this invocation.
+            return .deferred
+        }
+        try await verifyRemotely(session);try Task.checkCancellation()
+        switch outcome {
+        case .rejected(let causes):
+            let byID=Dictionary(uniqueKeysWithValues:group.members.map{($0.mutation.draft.id,$0.mutation.revision)})
+            guard Set(causes.keys).isSubset(of:Set(byID.keys)),causes.isEmpty || causes.values.contains(where:{if case .conflict=$0{return true};return false}) else {return .deferred}
+            let exact=Dictionary(uniqueKeysWithValues:causes.map{(byID[$0.key]!,$0.value)})
+            return try persistGroupConflict(attempted,reason:.conditionalSaveRejected,failures:exact.isEmpty ? nil : exact,session:session)
+        case .committed(let confirmations):
+            do {try validateAtomicGroupAcknowledgement(confirmations,requests:requests,scope:session.scope)}
+            catch {return .deferred}
+            try verify(session)
+            try store.acknowledgeGroup(scope:session.scope,groupID:group.id,snapshots:confirmations.map(\.snapshot),now:clock(),expected:attempted)
+            knownStale.subtract(requests.map(\.draft.id));absenceProofs.subtract(requests.map(\.draft.id))
+            publish(.recordsChanged,session:session)
+            return .acknowledged(group.members.count)
+        }
+    }
+
     /// One bounded in-app coordinator owns both outbound and inbound work.
     /// A transport failure leaves the attempted revision durable; the next
     /// trigger reconciles by read before any conditional resend.
@@ -832,7 +977,16 @@ public actor CloudKitCache {
         for _ in 0..<maxMutations {
             try Task.checkCancellation()
             try verify(session)
-            guard let entry = try store.nextPending(scope: session.scope) else { break }
+            guard let ready = try store.nextReadyGroup(scope:session.scope) else { break }
+            if ready.members.count > 1 {
+                switch try await syncAtomicGroup(ready,session:session) {
+                case .acknowledged(let count): announced += count
+                case .conflict(let count): conflicts += count
+                case .deferred: return .init(outcome:.deferred,acknowledged:announced,conflicts:conflicts,zone:nil)
+                }
+                continue
+            }
+            guard let entry = try store.nextPending(scope: session.scope) else { throw CacheError.corruptedStore }
             let head = entry.head, draft = head.mutation.draft, id = draft.id, mutationID = head.mutation.revision
             try await verifyRemotely(session)
             let remote: BackendRecord
@@ -842,7 +996,20 @@ public actor CloudKitCache {
                 return .init(outcome: .deferred, acknowledged: announced, conflicts: conflicts, zone: nil)
             }
             try await verifyRemotely(session); try Task.checkCancellation()
-            let decision = try reconcile(head, remote: remote, scope: session.scope)
+            var decision = try reconcile(head, remote: remote, scope: session.scope)
+            if case .acknowledge(let converged) = decision,
+               try store.requiresCausalAck(scope:session.scope,revision:mutationID) {
+                // A dependent atomic group needs the precise predecessor ACK,
+                // not standalone singleton value convergence. A never-sent
+                // unchanged exact base still receives a real CAS save.
+                if head.state == .queued, case .existing(let base)=head.base,
+                   let oldTag=base.changeTag, let tag=converged.changeTag,
+                   sameBytes(oldTag,tag), RecordDraft(snapshot:base).matches(converged) {
+                    decision = .send(.existing(converged))
+                } else {
+                    decision = .conflict(head.state == .reconciling ? .ambiguousGroupOutcome : .conditionalSaveRejected)
+                }
+            }
             do {
                 switch decision {
                 case .acknowledge(let snapshot):

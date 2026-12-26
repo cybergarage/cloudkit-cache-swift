@@ -73,6 +73,7 @@ public enum WriteConflict: String, Codable, Equatable, Sendable {
     case conditionalSaveRejected
     case unsupportedBase
     case unexpectedAcknowledgement
+    case ambiguousGroupOutcome
     case retryLimit
 }
 
@@ -169,12 +170,16 @@ public typealias NativeRecordModificationResult = (
     deleteResults: [CKRecord.ID: Result<Void, Error>]
 )
 
-/// Optional online-only transport. No group is accepted in the durable outbox.
+/// Native atomic transport. Durable group dispatch uses the same save-only
+/// atomic operation; online-only delete/modify semantics remain unchanged.
 public protocol CloudAtomicWriteBackend: CloudWriteBackend {
     func supportsAtomicWrites(scope: CacheScope) async throws -> Bool
     func validatePrepared(saving: [RecordSaveRequest], deleting: [RecordID], scope: CacheScope) throws
     func modifyRecords(saving: [RecordSaveRequest], deleting: [RecordID],
                        scope: CacheScope) async throws -> NativeRecordModificationResult
+    /// Whole save-only atomic group, never decomposed into singleton saves.
+    /// A committed result must contain complete, genuine confirmed snapshots.
+    func commitGroup(saving: [RecordSaveRequest], scope: CacheScope) async throws -> AtomicGroupCommitResult
 }
 
 public extension CloudAtomicWriteBackend {
@@ -206,6 +211,9 @@ struct DurableWriteGroup: Codable, Equatable {
     var members: [GroupMember]
     var state: PendingState
     var attempts: Int
+    /// Optional for existing v4 envelopes. Exact immutable member revision IDs
+    /// only; an unassigned top-level conflict has no fabricated per-ID cause.
+    var memberFailures: [UUID: GroupMemberFailure]? = nil
 
     var stateCode: Int32 {
         switch state { case .queued: return 0; case .reconciling: return 1; case .conflict: return 2 }
@@ -230,6 +238,9 @@ struct DurableWriteGroup: Codable, Equatable {
             case .after(let previous):
                 guard state == .queued, attempts == 0, previous != member.mutation.revision else { throw CacheError.corruptedStore }
             }
+        }
+        if let failures = memberFailures {
+            guard stateCode == 2, Set(failures.keys).isSubset(of:revisions) else { throw CacheError.corruptedStore }
         }
     }
 }
