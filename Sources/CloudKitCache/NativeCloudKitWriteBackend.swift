@@ -4,7 +4,7 @@ import Foundation
 
 /// Explicitly chosen by write-capable callers. The read-only native adapter
 /// remains mutation-free; the cache separately requires .enabled write mode.
-public struct NativeCloudKitWriteBackend: ZoneDeltaBackend, CloudAtomicWriteBackend, CloudQueryBackend {
+public struct NativeCloudKitWriteBackend: ZoneDeltaBackend, CloudAtomicWriteBackend, CloudQueryBackend, CloudFullRecordBatchBackend {
     private let read: NativeCloudKitReadBackend
     private let container: CKContainer
     public var zoneTokenFormat: String { read.zoneTokenFormat }
@@ -29,6 +29,9 @@ public struct NativeCloudKitWriteBackend: ZoneDeltaBackend, CloudAtomicWriteBack
     public func queryRecords(continuingFrom cursor: CKQueryOperation.Cursor, desiredKeys: [CKRecord.FieldKey]?,
                              resultsLimit: Int, scope: CacheScope) async throws -> NativeQueryResult {
         try await read.queryRecords(continuingFrom: cursor, desiredKeys: desiredKeys, resultsLimit: resultsLimit, scope: scope)
+    }
+    public func fullRecords(for ids: [RecordID], scope: CacheScope) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
+        try await read.fullRecords(for: ids, scope: scope)
     }
     public func projectedRecords(for ids: [RecordID], desiredKeys: [CKRecord.FieldKey],
                                  scope: CacheScope) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {

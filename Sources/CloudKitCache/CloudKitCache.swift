@@ -8,6 +8,7 @@ import CloudKit
 public actor CloudKitCache {
     public static let maximumBatch = 100
     public static let maximumPages = 10
+    public static let maximumConcurrentExactReads = 4
     public static let maximumPendingRecords = 100
     public static let maximumSendAttempts = 3
     private let store: SQLiteStore
@@ -17,6 +18,7 @@ public actor CloudKitCache {
     private let writeMode: LocalWriteMode
     private let exclusiveOwner: Bool
     private nonisolated let onlineAtomicTransport: Bool
+    private nonisolated let fullBatchTransport: Bool
     private var absenceProofs = Set<RecordID>()
     // An old worker retains its lock until its suspended call exits, even
     // after scope revocation. New account writes may queue locally meanwhile.
@@ -29,6 +31,9 @@ public actor CloudKitCache {
     private var generation = UUID()
     private var active: CacheSession?
     private var refreshing: UUID?
+    // Multiple disjoint exact reads share the existing exclusive refresh fence.
+    // Other operations still observe refreshing != nil; old leases lose all reservations.
+    private var exactReadWorkers: [UUID: Set<RecordID>] = [:]
     private var knownStale = Set<RecordID>()
     private var observers: [UUID: AsyncStream<CacheEvent>.Continuation] = [:]
     private var revision: UInt64 = 0
@@ -41,6 +46,7 @@ public actor CloudKitCache {
         self.store = try SQLiteStore(url: fileURL, exclusiveOwner: exclusiveOwner)
         self.exclusiveOwner = exclusiveOwner
         self.onlineAtomicTransport = backend is any CloudAtomicWriteBackend
+        self.fullBatchTransport = backend is any CloudFullRecordBatchBackend
         self.backend = backend; self.maxAge = maxAge; self.clock = clock; self.writeMode = writeMode
     }
 
@@ -65,6 +71,7 @@ public actor CloudKitCache {
         generation = UUID()
         active = nil
         refreshing = nil
+        exactReadWorkers.removeAll()
         knownStale.removeAll()
         absenceProofs.removeAll()
         automaticSession = nil
@@ -282,13 +289,99 @@ public actor CloudKitCache {
     /// Refresh exactly one record. A not-found response deletes only the
     /// matching cached record after checking the account a second time.
     /// Failed fetches do not overwrite cached snapshots. No blind retries.
+    nonisolated func hasFullBatchTransport() -> Bool { fullBatchTransport }
+
+    private func beginExactRead(ids: Set<RecordID>, session: CacheSession) throws -> UUID {
+        try verify(session)
+        guard syncWorker == nil, automaticTask == nil,
+              (refreshing == nil || !exactReadWorkers.isEmpty),
+              exactReadWorkers.count < Self.maximumConcurrentExactReads,
+              exactReadWorkers.values.allSatisfy({ $0.isDisjoint(with: ids) }) else {
+            throw CacheError.refreshInProgress
+        }
+        let attempt = UUID()
+        if refreshing == nil { refreshing = attempt }
+        exactReadWorkers[attempt] = ids
+        absenceProofs.subtract(ids)
+        return attempt
+    }
+
+    private func finishExactRead(_ attempt: UUID, session: CacheSession) {
+        guard exactReadWorkers.removeValue(forKey: attempt) != nil else { return }
+        if exactReadWorkers.isEmpty {
+            refreshing = nil
+            if automaticNeedsKick, automaticTask == nil { scheduleAutomatic(session: session) }
+        }
+    }
+
+    /// One native full-record batch; exact requested identity must be present
+    /// in every result, including failures, before any replica write. Disjoint
+    /// calls may overlap, but no other mutation/zone traversal can publish.
+    func fullRecords(for ids: [RecordID], session: CacheSession) async throws -> FullRecordBatchResult {
+        try verify(session)
+        guard let full = backend as? any CloudFullRecordBatchBackend else { throw CacheError.notImplemented }
+        guard ids.count <= Self.maximumBatch else { throw CacheError.limitExceeded }
+        var distinct = Set<RecordID>()
+        for id in ids {
+            try id.validate(in: session.scope)
+            guard distinct.insert(id).inserted else { throw CacheError.duplicateIdentifier }
+        }
+        if ids.isEmpty { return .init(results: [:], writable: []) }
+        let attempt = try beginExactRead(ids: distinct, session: session)
+        defer { finishExactRead(attempt, session: session) }
+        try await verifyRemotely(session)
+        let response: [CKRecord.ID: Result<CKRecord, Error>]
+        do { response = try await full.fullRecords(for: ids, scope: session.scope) }
+        catch {
+            try await verifyRemotely(session)
+            knownStale.formUnion(distinct)
+            publish(.statusChanged, session: session)
+            throw error
+        }
+        try await verifyRemotely(session)
+        try Task.checkCancellation()
+        do { try validateProjectedResults(response, ids: ids, scope: session.scope) }
+        catch { knownStale.formUnion(distinct); publish(.statusChanged, session: session); throw error }
+        var complete: [ConfirmedRecord] = [], invalidated: [RecordID] = []
+        var missing = Set<RecordID>(), stale = Set<RecordID>(), writable = Set<RecordID>()
+        for (key, value) in response {
+            let id = RecordID(key)
+            switch value {
+            case .success(let record):
+                // Unsupported complete native values remain readable to SDK
+                // clients, but never generate incomplete cache rows or a CAS
+                // witness. Remove any older disposable replica for this ID.
+                do {
+                    let snapshot = try RecordSnapshot(cloudKitRecord: record, completeness: .complete)
+                    try snapshot.validate(in: session.scope)
+                    complete.append(.init(snapshot: snapshot, completeness: .complete))
+                    if snapshot.changeTag != nil { writable.insert(id) }
+                } catch { invalidated.append(id) }
+            case .failure(let error):
+                if (error as? CKError)?.code == .unknownItem { missing.insert(id) }
+                else { stale.insert(id) }
+            }
+        }
+        do {
+            // One SQLite commit for all verified complete records, exact
+            // absences and disposable unsupported-row invalidations. The
+            // local outbox is never changed, even when it overlaps a read.
+            try apply(saved: complete, deleted: Array(missing) + invalidated, session: session)
+        } catch { knownStale.formUnion(distinct); publish(.statusChanged, session: session); throw error }
+        knownStale.formUnion(stale)
+        for id in missing {
+            if absenceProofs.count >= Self.maximumPendingRecords { _ = absenceProofs.popFirst() }
+            absenceProofs.insert(id)
+        }
+        if !complete.isEmpty || !missing.isEmpty || !invalidated.isEmpty { publish(.recordsChanged, session: session) }
+        else if !stale.isEmpty { publish(.statusChanged, session: session) }
+        return .init(results: response, writable: writable)
+    }
+
     public func refresh(id: RecordID, session: CacheSession) async throws -> RefreshResult {
         try verify(session); try id.validate(in: session.scope)
-        guard refreshing == nil, syncWorker == nil else { throw CacheError.refreshInProgress }
-        absenceProofs.remove(id)
-        let attempt = UUID()
-        refreshing = attempt
-        defer { if refreshing == attempt { refreshing = nil } }
+        let attempt = try beginExactRead(ids: [id], session: session)
+        defer { finishExactRead(attempt, session: session) }
         try await verifyRemotely(session)
         let result: BackendRecord
         do { result = try await backend.fetchRecord(id: id, scope: session.scope) }
@@ -460,7 +553,7 @@ public actor CloudKitCache {
     /// This is local-only; it is not a CloudKit record deletion.
     public func discardPending(id: RecordID, expectedLatestRevision: UUID, session: CacheSession) throws {
         try verify(session); _ = try writeBackend(); try id.validate(in: session.scope)
-        guard syncWorker == nil else { throw CacheError.refreshInProgress }
+        guard syncWorker == nil, !exactReadWorkers.values.contains(where: { $0.contains(id) }) else { throw CacheError.refreshInProgress }
         try store.discardPending(scope: session.scope, id: id, expectedLatest: expectedLatestRevision)
         absenceProofs.remove(id)
         publish(.recordsChanged, session: session)

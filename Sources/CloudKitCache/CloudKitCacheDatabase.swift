@@ -251,6 +251,18 @@ public actor CloudKitCacheDatabase {
             try record.validate(in: session.scope)
             guard distinct.insert(record).inserted else { throw CacheError.duplicateIdentifier }
         }
+        if readPolicy == .remoteConfirmed, cache.hasFullBatchTransport() {
+            let batch = try await cache.fullRecords(for: ids.map(RecordID.init), session: session)
+            try await checkLease()
+            for (id, value) in batch.results {
+                if case .success(let record) = value {
+                    let expectation: LocalSaveExpectation? = batch.writable.contains(RecordID(id))
+                        ? record.recordChangeTag.map { .confirmed(changeTag: $0) } : nil
+                    remember(record, expectation: expectation)
+                }
+            }
+            return batch.results
+        }
         var results: [CKRecord.ID: Result<CKRecord, Error>] = [:]
         for id in ids {
             try Task.checkCancellation()

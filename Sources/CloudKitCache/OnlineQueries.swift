@@ -9,6 +9,18 @@ public typealias NativeQueryResult = (
     queryCursor: CKQueryOperation.Cursor?
 )
 
+/// Optional native full-record batch transport. One request, no desiredKeys
+/// projection. Returned CKRecord and per-ID errors retain SDK semantics.
+public protocol CloudFullRecordBatchBackend: CloudRecordBackend {
+    func fullRecords(for ids: [RecordID], scope: CacheScope) async throws -> [CKRecord.ID: Result<CKRecord, Error>]
+}
+
+struct FullRecordBatchResult: Sendable {
+    let results: [CKRecord.ID: Result<CKRecord, Error>]
+    /// Only complete, successfully published snapshots may issue a CAS witness.
+    let writable: Set<RecordID>
+}
+
 /// Optional native-shaped online read transport. Query and projection results
 /// are never interpreted as complete cached records or delta checkpoints.
 public protocol CloudQueryBackend: CloudRecordBackend {
