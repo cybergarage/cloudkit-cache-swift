@@ -9,6 +9,48 @@ public enum ProbeFailure: String, Error, Sendable {
     case invalidConfiguration, invalidArguments, missingDevelopmentEntitlement, accountMismatch
     case accountUnavailable, zoneAlreadyExists, zoneNotProvenEmpty, unexpectedResult
     case schemaNotConfirmed, wrongAtomicOutcome, cleanupNotConfirmed, unexpectedZoneInventory
+    case atomicUnexpectedSuccess, atomicMixedResult, atomicMalformedResult, atomicOtherRejection
+}
+
+
+/// CloudKit's async modify API can return genuine per-record failures rather
+/// than throw. Never treat a successful call as a successful atomic write.
+/// Accept only an exact rejected fixture group with an actual stale witness.
+struct AtomicCASRejection {
+    static func validate(saveResults: [CKRecord.ID: Result<CKRecord,Error>],
+                         deleteResults: [CKRecord.ID: Result<Void,Error>],
+                         stale: CKRecord.ID, other: CKRecord.ID) throws {
+        guard stale != other, Set(saveResults.keys) == Set([stale,other]), deleteResults.isEmpty else {
+            throw ProbeFailure.atomicMalformedResult
+        }
+        let successes = saveResults.values.compactMap { try? $0.get() }.count
+        if successes == 2 { throw ProbeFailure.atomicUnexpectedSuccess }
+        if successes != 0 { throw ProbeFailure.atomicMixedResult }
+        guard case .failure(let staleError) = saveResults[stale],
+              case .failure(let otherError) = saveResults[other],
+              code(staleError) == .serverRecordChanged,
+              code(otherError) == .batchRequestFailed else {
+            throw ProbeFailure.atomicOtherRejection
+        }
+    }
+
+    static func validate(thrown error: CKError, stale: CKRecord.ID, other: CKRecord.ID) throws {
+        guard stale != other else { throw ProbeFailure.atomicMalformedResult }
+        if error.code == .serverRecordChanged { return }
+        guard error.code == .partialFailure, let details = error.partialErrorsByItemID,
+              let staleError = details[AnyHashable(stale)], code(staleError) == .serverRecordChanged else {
+            throw ProbeFailure.atomicOtherRejection
+        }
+        // A top-level partial failure may omit an aborted peer, but never
+        // accept an unexpected record ID or unrelated error category.
+        for (key,value) in details {
+            if key == AnyHashable(stale) { continue }
+            guard key == AnyHashable(other), code(value) == .batchRequestFailed else {
+                throw ProbeFailure.atomicOtherRejection
+            }
+        }
+    }
+    private static func code(_ error: Error) -> CKError.Code? { (error as? CKError)?.code }
 }
 
 public enum ProbeQueryMode: String, Decodable, Sendable {

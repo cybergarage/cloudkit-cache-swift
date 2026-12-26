@@ -391,14 +391,13 @@ public struct DevelopmentProbe: Sendable {
         let a = try await db.record(for:c.id("a")), e = try await db.record(for:c.id("e"))
         c.set(99,on:a); c.set(99,on:e)
         do {
-            _ = try await db.modifyRecords(saving:[a,e],deleting:[],savePolicy:.ifServerRecordUnchanged,atomically:true)
-            throw ProbeFailure.wrongAtomicOutcome
+            let response = try await db.modifyRecords(saving:[a,e],deleting:[],savePolicy:.ifServerRecordUnchanged,atomically:true)
+            try AtomicCASRejection.validate(saveResults:response.saveResults,deleteResults:response.deleteResults,
+                                           stale:a.recordID,other:e.recordID)
+            print("CAS rejection shape=per-id-all-failure")
         } catch let error as CKError {
-            let stale = error.code == .serverRecordChanged ||
-                (error.code == .partialFailure && (error.partialErrorsByItemID?.values.contains {
-                    ($0 as? CKError)?.code == .serverRecordChanged
-                } ?? false))
-            try require(stale,.wrongAtomicOutcome)
+            try AtomicCASRejection.validate(thrown:error,stale:a.recordID,other:e.recordID)
+            print("CAS rejection shape=top-level-cloudkit-error")
         }
         try require(await latch.consumed(),.wrongAtomicOutcome)
         try c.verifyRecord(try await c.read(c.id("a")),id:c.id("a"),value:41)
