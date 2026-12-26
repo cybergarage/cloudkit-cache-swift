@@ -6,6 +6,8 @@
   "recordType": "ExistingExampleType",
   "numberField": "existingNumber",
   "textField": "existingText",
+  "queryMode": "integerRangeSorted",
+  "sortDateField": null,
   "existingDevelopmentSchemaConfirmed": false,
   "cleanupOnSuccess": false
 }

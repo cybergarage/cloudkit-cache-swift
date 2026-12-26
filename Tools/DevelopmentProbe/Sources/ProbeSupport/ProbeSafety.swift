@@ -11,6 +11,14 @@ public enum ProbeFailure: String, Error, Sendable {
     case schemaNotConfirmed, wrongAtomicOutcome, cleanupNotConfirmed, unexpectedZoneInventory
 }
 
+public enum ProbeQueryMode: String, Decodable, Sendable {
+    /// Existing integer field must be queryable AND sortable.
+    case integerRangeSorted
+    /// Existing text field must be queryable. Optional Date sort must also
+    /// use an independently confirmed existing sortable Date field.
+    case textNonempty
+}
+
 public struct ProbeConfiguration: Decodable, Sendable {
     public let containerIdentifier: String
     public let zoneName: String
@@ -20,6 +28,8 @@ public struct ProbeConfiguration: Decodable, Sendable {
     public let recordType: String
     public let numberField: String
     public let textField: String
+    public let queryMode: ProbeQueryMode?
+    public let sortDateField: String?
     /// CloudKit SDK cannot prove a Development schema/index already exists.
     /// This assertion must come from a reviewed existing schema, not a guess.
     public let existingDevelopmentSchemaConfirmed: Bool
@@ -35,13 +45,79 @@ public struct ProbeConfiguration: Decodable, Sendable {
               validSchemaName(recordType), validSchemaName(numberField), validSchemaName(textField),
               numberField != textField, numberField.lowercased() != textField.lowercased()
         else { throw ProbeFailure.invalidConfiguration }
+        if let dateField = sortDateField {
+            guard queryMode == .textNonempty, validSchemaName(dateField),
+                  dateField.lowercased() != numberField.lowercased(),
+                  dateField.lowercased() != textField.lowercased()
+            else { throw ProbeFailure.invalidConfiguration }
+        }
         if let hash = accountSHA256 {
             guard hash.count == 64, hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
             else { throw ProbeFailure.invalidConfiguration }
         }
         if requireExecution {
             guard existingDevelopmentSchemaConfirmed else { throw ProbeFailure.schemaNotConfirmed }
-            guard accountSHA256 != nil, approvedZoneName == zoneName else { throw ProbeFailure.invalidConfiguration }
+            guard accountSHA256 != nil, approvedZoneName == zoneName, queryMode != nil else { throw ProbeFailure.invalidConfiguration }
+        }
+    }
+
+    /// All fields in the bounded synthetic fixture; never invent an index or
+    /// write an optional third field unless explicitly configured.
+    var fixtureFieldNames: Set<String> {
+        Set([numberField,textField] + (sortDateField.map { [$0] } ?? []))
+    }
+
+    func queryForFixture() throws -> CKQuery {
+        guard let queryMode else { throw ProbeFailure.invalidConfiguration }
+        try validate(requireExecution:false)
+        let query: CKQuery
+        switch queryMode {
+        case .integerRangeSorted:
+            query = CKQuery(recordType:recordType,predicate:NSPredicate(format:"%K >= %@",numberField,NSNumber(value:0)))
+            query.sortDescriptors = [NSSortDescriptor(key:numberField,ascending:true)]
+        case .textNonempty:
+            query = CKQuery(recordType:recordType,predicate:NSPredicate(format:"%K != %@",textField,""))
+            if let sortDateField {
+                query.sortDescriptors = [NSSortDescriptor(key:sortDateField,ascending:true)]
+            }
+        }
+        return query
+    }
+
+    /// Stable synthetic timestamps, independent of numeric edits. No Date
+    /// is generated or saved when the optional sort field is absent.
+    func fixtureDate(recordName: String) -> Date? {
+        guard sortDateField != nil,
+              let index = ["a","b","c","d","e"].map({ "synthetic-"+$0 }).firstIndex(of:recordName) else { return nil }
+        return Date(timeIntervalSince1970:1_700_000_000 + TimeInterval(index*60))
+    }
+
+    /// Local SDK record construction only. Every fixture row uses just the
+    /// configured existing fields, and the exact one approved private zone.
+    func seedRecord(label: String, zone: CKRecordZone.ID) throws -> CKRecord {
+        try validate(requireExecution:false)
+        guard zone.zoneName == zoneName, zone.ownerName == CKCurrentUserDefaultName,
+              let index = ["a","b","c","d","e"].firstIndex(of:label) else {
+            throw ProbeFailure.invalidConfiguration
+        }
+        let id = CKRecord.ID(recordName:"synthetic-"+label,zoneID:zone)
+        let record = CKRecord(recordType:recordType,recordID:id)
+        record[numberField] = NSNumber(value:Int64(index+1))
+        record[textField] = id.recordName as NSString
+        if let sortDateField {
+            guard let date = fixtureDate(recordName:id.recordName) else { throw ProbeFailure.invalidConfiguration }
+            record[sortDateField] = date as NSDate
+        }
+        return record
+    }
+
+    /// Numeric values at query time, after the write-back and write-through
+    /// stages, are 11,22,3,4,5. Optional date values are still A...E sorted.
+    var expectedQueryOrder: [String]? {
+        switch queryMode {
+        case .integerRangeSorted: return ["c","d","e","a","b"].map { "synthetic-"+$0 }
+        case .textNonempty: return sortDateField == nil ? nil : ["a","b","c","d","e"].map { "synthetic-"+$0 }
+        case nil: return nil
         }
     }
 

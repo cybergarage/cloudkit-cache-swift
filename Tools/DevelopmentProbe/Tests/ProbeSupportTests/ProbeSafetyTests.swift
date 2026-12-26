@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import CloudKit
 import Foundation
 import XCTest
 @testable import ProbeSupport
@@ -9,7 +10,8 @@ final class ProbeSafetyTests: XCTestCase {
                         zone:String = "CloudKitCacheProbe-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
                         account:String? = String(repeating:"a",count:64),
                         recordType:String = "Example", numberField:String = "number",
-                        textField:String = "text", schemaConfirmed:Bool = true, approvedZone:String? = nil) throws -> Data {
+                        textField:String = "text", schemaConfirmed:Bool = true, approvedZone:String? = nil,
+                        queryMode:String? = "integerRangeSorted", sortDateField:String? = nil) throws -> Data {
         var value: [String:Any] = [
             "containerIdentifier":container,"zoneName":zone,"recordType":recordType,
             "numberField":numberField,"textField":textField,
@@ -17,6 +19,8 @@ final class ProbeSafetyTests: XCTestCase {
             "approvedZoneName":approvedZone ?? zone
         ]
         value["accountSHA256"] = account ?? NSNull()
+        value["queryMode"] = queryMode ?? NSNull()
+        value["sortDateField"] = sortDateField ?? NSNull()
         return try JSONSerialization.data(withJSONObject:value)
     }
     private func parse(_ data:Data) throws -> ProbeConfiguration {
@@ -78,5 +82,76 @@ final class ProbeSafetyTests: XCTestCase {
         XCTAssertThrowsError(try ProbeConfiguration.load(from:link.path))
         try FileManager.default.setAttributes([.posixPermissions:0o644],ofItemAtPath:file.path)
         XCTAssertThrowsError(try ProbeConfiguration.load(from:file.path))
+    }
+
+    func testExplicitExistingIndexModeAndOptionalDateValidation() throws {
+        XCTAssertNoThrow(try parse(config(queryMode:"integerRangeSorted")).validate(requireExecution:true))
+        XCTAssertNoThrow(try parse(config(queryMode:"textNonempty")).validate(requireExecution:true))
+        XCTAssertNoThrow(try parse(config(queryMode:"textNonempty",sortDateField:"date")).validate(requireExecution:true))
+        XCTAssertThrowsError(try parse(config(queryMode:nil)).validate(requireExecution:true))
+        XCTAssertNoThrow(try parse(config(queryMode:nil)).validate(requireExecution:false))
+        XCTAssertThrowsError(try parse(config(queryMode:"automatic")))
+        XCTAssertThrowsError(try parse(config(queryMode:"integerRangeSorted",sortDateField:"date")).validate(requireExecution:true))
+        XCTAssertThrowsError(try parse(config(queryMode:"textNonempty",sortDateField:"NUMBER")).validate(requireExecution:true))
+        XCTAssertThrowsError(try parse(config(queryMode:"textNonempty",sortDateField:"text")).validate(requireExecution:true))
+        XCTAssertThrowsError(try parse(config(queryMode:"textNonempty",sortDateField:"creationDate")).validate(requireExecution:true))
+    }
+
+    func testQueryFactoryPreservesRequestedExistingIndexSemantics() throws {
+        let integer = try parse(config(queryMode:"integerRangeSorted"))
+        let integerQuery = try integer.queryForFixture()
+        XCTAssertEqual(integerQuery.recordType,"Example")
+        // CKQuery deliberately disables local predicate evaluation. Compare
+        // the SDK predicate expression without attempting to enable it.
+        XCTAssertEqual(integerQuery.predicate.predicateFormat,
+                       NSPredicate(format:"%K >= %@","number",NSNumber(value:0)).predicateFormat)
+        XCTAssertEqual(integerQuery.sortDescriptors?.first?.key,"number")
+        XCTAssertEqual(integerQuery.sortDescriptors?.first?.ascending,true)
+        XCTAssertEqual(integer.fixtureFieldNames,Set(["number","text"]))
+        XCTAssertNil(integer.fixtureDate(recordName:"synthetic-a"))
+        XCTAssertEqual(integer.expectedQueryOrder,["synthetic-c","synthetic-d","synthetic-e","synthetic-a","synthetic-b"])
+
+        let text = try parse(config(queryMode:"textNonempty"))
+        let textQuery = try text.queryForFixture()
+        XCTAssertEqual(textQuery.predicate.predicateFormat,
+                       NSPredicate(format:"%K != %@","text","").predicateFormat)
+        XCTAssertTrue(textQuery.sortDescriptors?.isEmpty ?? true)
+        XCTAssertNil(text.expectedQueryOrder)
+        XCTAssertEqual(text.fixtureFieldNames,Set(["number","text"]))
+        XCTAssertNil(text.fixtureDate(recordName:"synthetic-a"))
+
+        let dated = try parse(config(queryMode:"textNonempty",sortDateField:"date"))
+        let datedQuery = try dated.queryForFixture()
+        XCTAssertEqual(datedQuery.predicate.predicateFormat,textQuery.predicate.predicateFormat)
+        XCTAssertEqual(datedQuery.sortDescriptors?.first?.key,"date")
+        XCTAssertEqual(datedQuery.sortDescriptors?.first?.ascending,true)
+        XCTAssertEqual(dated.fixtureFieldNames,Set(["number","text","date"]))
+        let times = try ["a","b","c","d","e"].map {
+            try XCTUnwrap(dated.fixtureDate(recordName:"synthetic-"+$0))
+        }
+        XCTAssertEqual(times.map(\.timeIntervalSince1970),[1_700_000_000,1_700_000_060,1_700_000_120,1_700_000_180,1_700_000_240])
+        XCTAssertNil(dated.fixtureDate(recordName:"unexpected"))
+        XCTAssertEqual(dated.expectedQueryOrder,["synthetic-a","synthetic-b","synthetic-c","synthetic-d","synthetic-e"])
+    }
+
+    func testSyntheticSDKRecordsOnlyContainExplicitExistingFields() throws {
+        let plain = try parse(config(queryMode:"textNonempty"))
+        let zone = CKRecordZone.ID(zoneName:plain.zoneName,ownerName:CKCurrentUserDefaultName)
+        let dated = try parse(config(queryMode:"textNonempty",sortDateField:"date"))
+        for (index,label) in ["a","b","c","d","e"].enumerated() {
+            let unordered = try plain.seedRecord(label:label,zone:zone)
+            XCTAssertEqual(Set(unordered.allKeys()),Set(["number","text"]))
+            XCTAssertEqual((unordered["number"] as? NSNumber)?.int64Value,Int64(index+1))
+            XCTAssertEqual(unordered["text"] as? String,"synthetic-"+label)
+            XCTAssertNil(unordered["date"])
+            let ordered = try dated.seedRecord(label:label,zone:zone)
+            XCTAssertEqual(Set(ordered.allKeys()),Set(["number","text","date"]))
+            XCTAssertEqual(ordered["date"] as? Date,dated.fixtureDate(recordName:"synthetic-"+label))
+            XCTAssertEqual(ordered.recordID.zoneID,zone)
+            XCTAssertNil(ordered.recordChangeTag)
+        }
+        XCTAssertThrowsError(try dated.seedRecord(label:"other",zone:zone))
+        XCTAssertThrowsError(try dated.seedRecord(label:"a",zone:.init(zoneName:"OtherZone",ownerName:CKCurrentUserDefaultName)))
+        XCTAssertThrowsError(try dated.seedRecord(label:"a",zone:.init(zoneName:plain.zoneName,ownerName:"other-owner")))
     }
 }
