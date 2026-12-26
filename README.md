@@ -1,2 +1,82 @@
-# cloudkit-cache-swift
-Scoped persistent read-only record cache for Apple CloudKit in Swift.
+# CloudKitCache
+
+A small Swift package for a verified, persistent, **read-only CloudKit record cache** on iOS 17+ and macOS 14+. Native CloudKit, SQLite3 and Swift concurrency; no third-party runtime dependencies.
+
+This is an initial implementation under development, not a released version. CloudKit remains authoritative. No schema creation, cloud mutation, background task, automatic retries, offline write queue, or app-owned data migration is performed.
+
+## Model
+
+- A cache scope includes the exact container identifier, **signed CloudKit environment**, private database, verified account record name, custom zone name and owner. A fresh, opaque in-memory session must be obtained through the backend before reading persisted records. The cache never lists stored account namespaces. The application must not display cached records before account verification.
+- The SQLite file stores immutable record IDs, record type, change tag, creation/modification timestamps, the exact supported field values and verification timestamp. An absent field and an integer zero are different. Every local write batch is atomic.
+- A lookup returns `hit` (within an age threshold), `stale` (age exceeded or failed refresh in this verified session), or `miss` (unknown, **not** confirmed remote absence). Cached type pages are not a complete remote roster or an arbitrary query interpreter. Only a successful exact-ID refresh returning confirmed absence removes a cached row automatically.
+- Completeness is explicit. A full `CKRecord` is accepted only with caller/backend attestation of a non-projected read. Partial/unknown results and records containing unsupported fields are rejected as a whole; the previous snapshot is unchanged. Supported fields: String, Int64, finite Double, Boolean as NSNumber, Date, Data. Assets, references, locations, arrays and other types are deliberately unsupported. No silent coercion or partial record storage.
+- `NativeCloudKitReadBackend` uses read-only CloudKit account and exact-ID record APIs. `CloudRecordBackend` permits an injected backend for testing or app-specific authoritative reads. CloudKit does not expose a public environment property on the container/database; the native adapter **requires** a caller-provided verified signed-environment provider. APNs and CloudKit environments are not interchangeable.
+- Maximum 100 cache rows per local apply/query page, 512 fields and 1 MiB encoded payload per record. One refresh is in flight per cache actor; concurrent apply/refresh is explicitly rejected. Use one actor per file. Durable delta tokens, full-zone reconciliation, observation streams and more field types are future issues.
+
+## Usage
+
+Use the package product `CloudKitCache` in your Swift package or Xcode project. The following is an entirely synthetic example: no Apple Account or CloudKit connection is required. The backend contract requires verifying the actual signed container/account/zone in production, not returning a hardcoded identity.
+
+```swift
+import CloudKitCache
+import Foundation
+
+struct ExampleBackend: CloudRecordBackend {
+    let scope: CacheScope
+    let row: RecordSnapshot
+
+    func verifiedScope() async throws -> CacheScope { scope } // synthetic fixture only
+
+    func fetchRecord(id: RecordID, scope: CacheScope) async throws -> BackendRecord {
+        guard scope == self.scope, id == row.id else { throw CacheError.invalidScope }
+        return .record(.init(snapshot: row, completeness: .complete))
+    }
+}
+
+let scope = try CacheScope(
+    container: "iCloud.example.cache",
+    environment: .development,
+    accountRecordName: "synthetic-account",
+    zoneName: "ExampleZone",
+    zoneOwnerName: "synthetic-owner"
+)
+let id = RecordID(recordName: "example-1", zoneName: scope.zoneName,
+                  zoneOwnerName: scope.zoneOwnerName)
+let row = RecordSnapshot(id: id, recordType: "Example", fields: ["count": .integer(0)])
+let backend = ExampleBackend(scope: scope, row: row)
+
+// Choose a new dedicated, app-owned, owner-only directory. Never point this
+// package at an existing application database or shared directory.
+let directory = FileManager.default.temporaryDirectory
+    .appendingPathComponent("CloudKitCacheExample-\(UUID().uuidString)")
+try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                        attributes: [.posixPermissions: 0o700])
+let cache = try CloudKitCache(fileURL: directory.appendingPathComponent("cache.sqlite"), backend: backend)
+let session = try await cache.activate(expected: scope)
+_ = try await cache.refresh(id: id, session: session)
+let result = try await cache.cachedRecord(id: id, session: session)
+```
+
+The native backend accepts a caller-supplied `CKContainer`, `CKRecordZone.ID` and verified CloudKit environment provider. The caller supplies its own signed entitlements and valid CloudKit schema; this library does not infer/create them. Verify the current account at launch before activating a cache namespace. On account-change notifications, sign-out, zone or environment change, immediately hide previous cloud content and call `await cache.deactivate()`; obtain a fresh lease only after verification. Do not persist leases or automatically re-display old data while waiting. A native backend checks identity both before/after refresh via the coordinator; the app must still handle platform account-change notifications, including identity changes while requests are in flight. If account verification becomes unavailable the coordinator rejects that lease. A failed data fetch preserves prior rows only when re-verification succeeds. Offline cached content is read-only and must not be represented as fresh authoritative data.
+
+When your own cloud mutation succeeds, you can call `applyCommittedChanges(saved:deleted:session:)` with complete confirmed records and exact confirmed deleted IDs; this updates **only SQLite**. Alternatively `invalidate(session:)` removes that local cache namespace and invalidates its lease. Never enqueue or replay cloud mutations from these snapshots.
+
+## Storage and security
+
+Use a dedicated sandbox-protected, owner-only directory (0700) with a unique cache filename. The file is created with 0600 permissions, SQLite no-follow open, application ID and format version checks; symlink/nonregular/hardlinked files, insecure permissions and unexpected WAL files are rejected. SQLite transactions use a rollback journal and full synchronization. Corruption fails closed; this package never automatically deletes/repairs an unrelated file. Explicitly discard/rebuild a known cache file only under the application's own policy after closing all handles. The cache is not the authoritative store.
+
+Records may contain sensitive data. SQLite is **not encrypted by this package**. Use platform sandbox and file protection appropriate to the application; protect the directory and SQLite journal, exclude derived cache files from backups as appropriate, and handle sign-out/data erasure according to the application's privacy policy. The scope namespace is hashed, not a secret or encryption mechanism. This is not protection against an attacker with access as the same user or the app process.
+
+## Verification
+
+```sh
+swift test
+xcodebuild -scheme cloudkit-cache-swift -configuration Release \
+  -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+```
+
+Tests use synthetic records, SQLite in isolated temporary directories and an injected backend. No live CloudKit subscriptions, accounts, zones, writes or schema are needed. Actual signed iOS/macOS network interoperability and push/delta reconciliation are not yet verified.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
