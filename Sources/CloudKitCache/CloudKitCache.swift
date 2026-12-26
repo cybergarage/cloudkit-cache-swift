@@ -15,8 +15,8 @@ public actor CloudKitCache {
     private let backend: any CloudRecordBackend
     private let clock: @Sendable () -> Date
     private let maxAge: TimeInterval
-    private let writeMode: LocalWriteMode
-    private let exclusiveOwner: Bool
+    private nonisolated let writeMode: LocalWriteMode
+    private nonisolated let exclusiveOwner: Bool
     private nonisolated let onlineAtomicTransport: Bool
     private nonisolated let fullBatchTransport: Bool
     private var absenceProofs = Set<RecordID>()
@@ -547,12 +547,15 @@ public actor CloudKitCache {
         return receipt
     }
 
-    /// Internal phase-2 grouped local admission. The public SDK-shaped facade
-    /// remains gated until the separate receipt/witness usability phase.
-    func stageAtomicGroup(saving intents:[OnlineSaveIntent],session:CacheSession) throws -> GroupSaveReceipt {
-        try verify(session)
-        guard writeMode == .enabled, backend is any CloudAtomicWriteBackend else {throw CacheError.notImplemented}
+    nonisolated func requireAtomicWriteBackGroups() throws {
+        guard writeMode == .enabled,onlineAtomicTransport else {throw CacheError.notImplemented}
         guard exclusiveOwner else {throw CacheError.exclusiveOwnerRequired}
+    }
+
+    /// Durable save-only group admission under the verified local lease.
+    func stageAtomicGroup(saving intents:[OnlineSaveIntent],session:CacheSession) throws -> GroupSaveReceipt {
+        try verify(session);try Task.checkCancellation()
+        try requireAtomicWriteBackGroups()
         guard strictRemoteWorker == nil else {throw CacheError.refreshInProgress}
         let receipt = try store.enqueueGroup(scope:session.scope,intents:intents.map{
             .init(draft:$0.draft,expectation:$0.expectation,confirmedAbsent:absenceProofs.contains($0.draft.id))
@@ -561,6 +564,28 @@ public actor CloudKitCache {
         publish(.recordsChanged,session:session)
         scheduleAutomatic(session:session)
         return receipt
+    }
+
+    func atomicGroupStatus(_ receipt:LocalAtomicGroupReceipt,session:CacheSession) throws -> LocalAtomicGroupStatus {
+        try verify(session)
+        guard sameBytes(receipt.scopeKey,session.scope.storageKey),receipt.lease==session.generation else {throw CacheError.invalidScope}
+        for id in receipt.memberRevisions.keys {try id.validate(in:session.scope)}
+        return try store.atomicGroupStatus(scope:session.scope,receipt:receipt)
+    }
+
+    func atomicGroupReceipt(id:RecordID,revision:UUID,session:CacheSession) throws -> LocalAtomicGroupReceipt? {
+        try verify(session);try id.validate(in:session.scope)
+        return try store.atomicGroupReceipt(scope:session.scope,id:id,revision:revision,lease:session.generation)
+    }
+
+    func discardAtomicGroup(_ receipt:LocalAtomicGroupReceipt,session:CacheSession) throws {
+        try verify(session);try Task.checkCancellation();_ = try writeBackend()
+        guard sameBytes(receipt.scopeKey,session.scope.storageKey),receipt.lease==session.generation else {throw CacheError.invalidScope}
+        guard syncWorker==nil,refreshing==nil else {throw CacheError.refreshInProgress}
+        for id in receipt.memberRevisions.keys {try id.validate(in:session.scope)}
+        try store.discardAtomicGroup(scope:session.scope,receipt:receipt)
+        absenceProofs.subtract(receipt.memberRevisions.keys);knownStale.subtract(receipt.memberRevisions.keys)
+        publish(.recordsChanged,session:session)
     }
 
     // Scoped diagnostic foundation for the later public receipt/status API.

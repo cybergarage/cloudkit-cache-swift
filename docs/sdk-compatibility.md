@@ -32,7 +32,7 @@ The example assumes a full existing cached record. A cache miss is unknown, not 
 ## Independent read and write policies
 
 - Read policy `.cacheOnly` (new initializer default) returns complete effective cached values, including stale/pending values; unknown means `cacheMiss`. There is no hidden network fallback. Use `refreshRecord(for:)` or inbound-only `refreshZone()` explicitly (available with either write policy). `.remoteConfirmed` performs an authoritative online read, checks genuine archived server system fields, and does not overlay pending local values. This is independent of the write policy.
-- Write policy `.writeBack` means a single full absolute save returns a durably accepted local value, not a server ACK. Returned local copies carry no invented change tag. The caller queries `syncStatus(for:)` and `events()`, then synchronizes explicitly or opts into in-process automatic triggers. For an existing record, the facade tracks a bounded weak witness of the exact issued object's confirmed tag or local revision. Stale/untracked or incomplete objects cannot overwrite newer local state. Re-read after a superseded/acknowledged pending revision. Do not concurrently mutate the same CKRecord across tasks.
+- Write policy `.writeBack` means a full absolute save (including save-only groups when explicitly enabled) returns a durably accepted local value, not a server ACK. Returned local copies carry no invented change tag. The caller queries `syncStatus(for:)` and `events()`, then synchronizes explicitly or opts into in-process automatic triggers. For an existing record, the facade tracks a bounded weak witness of the exact issued object's confirmed tag or local revision. Stale/untracked or incomplete objects cannot overwrite newer local state. Re-read after a superseded/acknowledged pending revision. Do not concurrently mutate the same CKRecord across tasks.
 - Write policy `.writeThrough` means online conditional save, with no offline acceptance or queue. Native construction opens the protected store exclusively; real SDK save results are returned. An existing cached read is still not a remote version guarantee: verify the exact complete base and its observed tag before conditional submission, or fail explicitly. Legacy injected single-save-only backends retain the existing strict single-save path but cannot implement a group; native online group transport requires exclusive owner.
 - Construction with the legacy `mode: .localFirst` remains equivalent to cacheOnly + writeBack; `mode: .remoteConfirmed` maps to remoteConfirmed + writeThrough. The legacy mode property reflects the write shorthand only with mixed independent policies; inspect readPolicy/writePolicy instead.
 
@@ -43,7 +43,7 @@ The example assumes a full existing cached record. A cache miss is unknown, not 
 | Method | cacheOnly | remoteConfirmed |
 | --- | --- | --- |
 | record(for:), fetch(withRecordID:) | complete effective cache, unversioned copy, cacheMiss on unknown | authoritative online, genuine metadata; verified missing maps to unknownItem |
-| records(for:desiredKeys:) | up to 100 unique IDs, per-ID Result, nil desiredKeys | same bound, authoritative sequential reads, nil desiredKeys |
+| records(for:desiredKeys:) | up to 100 unique IDs, per-ID Result, nil desiredKeys | same bound, one native full batch when supported, nil desiredKeys |
 | records(for:desiredKeys:) non-nil (including []) | explicit native online projection, read-only | same |
 | matching query / opaque cursor continuation | explicit native online query, exact zone, up to 100 per page, read-only | same |
 | recordZone(for:) | explicit exact-zone online capability read | same |
@@ -55,7 +55,8 @@ The example assumes a full existing cached record. A cache miss is unknown, not 
 | --- | --- | --- |
 | save(_ record: CKRecord) | complete witnessed, durable single-value local acceptance | strict online conditional save, actual server result |
 | modifyRecords: one save / no delete / CAS / atomic true | same single-value local acceptance | one online request |
-| modifyRecords: multiple saves and/or IDs to delete / CAS / atomic true | online-confirmed only with explicit onlineAtomicOperations: .allowed; otherwise notImplemented | online-confirmed, single native atomic operation |
+| modifyRecords: multiple saves, no delete / CAS / atomic true | whole local acceptance with `atomicWriteBackGroups: .enabled`; otherwise online-confirmed only with `onlineAtomicOperations: .allowed` | online-confirmed, single native atomic operation |
+| modifyRecords: mixed save/delete or delete-only / CAS / atomic true | online-confirmed only with explicit `onlineAtomicOperations: .allowed`; no offline deletion | online-confirmed, single native atomic operation |
 | deleteRecord(withID:) | same online-only opt-in | online unconditional ID deletion |
 | empty request, other policies, atomically false | notImplemented before effects | notImplemented before effects |
 | cross-zone, duplicate/overlapping IDs, unsupported values, limits | validation error before mutation | validation error before mutation |
@@ -90,6 +91,27 @@ A query is neither an exact record refresh nor a complete zone inventory, and cu
 
 The existing coordinator serializes these read requests with refresh and outbound sync, checks active identity immediately before/after the native result, rejects out-of-scope/malformed responses, and suppresses results for a cancelled or superseded lease. Local-only pending values may still be accepted independently by write-back while a query awaits its server result; no query cache mutation can overwrite them. An already opted-in local save or explicit sync opportunity deferred by a read fence resumes once when that fence releases; a query alone never initiates upload. See Apple's [query](https://developer.apple.com/documentation/cloudkit/ckdatabase/records(matching:inzonewith:desiredkeys:resultslimit:)), [continuation](https://developer.apple.com/documentation/cloudkit/ckdatabase/records(continuingmatchfrom:desiredkeys:resultslimit:)), [batch records](https://developer.apple.com/documentation/cloudkit/ckdatabase/records(for:desiredkeys:)), and [results limit](https://developer.apple.com/documentation/cloudkit/ckqueryoperation/resultsLimit) API descriptions.
 
+## Save-only grouped write-back and explicit receipts
+
+Enable `atomicWriteBackGroups: .enabled` only with `.writeBack` (default disabled). Native construction acquires the exclusive protected SQLite owner; injected caches must provide `exclusiveOwner: true` and the atomic write transport. With both grouped write-back and `onlineAtomicOperations: .allowed`, save-only groups are locally accepted and mixed/hard deletions remain online-only. A write-through caller cannot enable grouped write-back.
+
+```swift
+let edit = try await db.editableCopy(of: first) // same issued complete witness, no extra fetch
+edit["count"] = NSNumber(value: 42)
+let local = try await db.modifyRecords(saving: [edit, second], deleting: [],
+                                       savePolicy: .ifServerRecordUnchanged, atomically: true)
+let accepted = try local.saveResults[edit.recordID]!.get() // unversioned local result
+if let receipt = try await db.pendingAtomicGroup(for: accepted) {
+    let status = try await db.syncStatus(for: receipt)
+    // If the caller explicitly confirms dropping this whole local leaf group:
+    // try await db.discardAtomicGroup(receipt)
+}
+```
+
+The optional `saveAtomicGroup(_:)` returns `LocalAtomicGroupAcceptance` directly: exact receipt plus all local unversioned SDK records. Both APIs use the same all-or-nothing local transaction and dispatch later via the same coordinator. All members must be full valid values with current verified local expectations; stale/unverified/unsupported members fail the entire admission. Cancellation before admission commits nothing; if the lease changes after commit, old-scope receipt/result delivery is suppressed while durable work remains in its original scope. A record read with `.cacheOnly` exposes the effective pending overlay; `.remoteConfirmed` intentionally exposes the authoritative remote version only, not already pending edits. Re-read a superseded local witness rather than blindly retry.
+
+`editableCopy(of:)` accepts only a complete record object issued by the same active facade and witness. An ordinary archive/reconstruction or projection is not a trusted full read, even with a change tag. No extra native fetch or invented system metadata. Pending local records stay unversioned. Receipts are exact scope/lease-bound and expose current pending/conflicted state with known per-member evidence; `.notPending` is not a server acknowledgment. Obtain an exact current-lease receipt from the effective record after reopen. Explicit caller-confirmed discard is local-only, whole-group and leaf-first, rejects reconciling/dependent/foreign receipts, and never undoes a server write. The [group design](durable-atomic-group-storage.md) describes conservative unknown-outcome reconciliation and bounds.
+
 ## Online atomic operations
 
 ```swift
@@ -107,7 +129,7 @@ let saved = try results.saveResults[first.recordID]!.get()
 try results.deleteResults[obsoleteID]!.get()
 ```
 
-Write-back callers may opt in at construction using `onlineAtomicOperations: .allowed`. This does not turn groups or deletes into offline work. Injected backends must implement CloudAtomicWriteBackend and explicitly create a CloudKitCache with `exclusiveOwner: true`. A protected advisory ownership lock excludes other current library connections to that store, including other processes. Use one coordinator per store; do not concurrently write the SQLite file directly or with older library versions that do not participate in this lock. No new CloudKit schema or record type.
+Write-back callers may opt in at construction using `onlineAtomicOperations: .allowed`. This does not turn groups or deletes into offline work unless the independent `atomicWriteBackGroups: .enabled` opt-in is set for save-only groups; mixed/deletes remain online-only. Injected backends must implement CloudAtomicWriteBackend and explicitly create a CloudKitCache with `exclusiveOwner: true`. A protected advisory ownership lock excludes other current library connections to that store, including other processes. Use one coordinator per store; do not concurrently write the SQLite file directly or with older library versions that do not participate in this lock. No new CloudKit schema or record type.
 
 The full request is bounded to at most 100 combined records, with a 1 MiB conservative encoded draft/base/ID budget; unsupported fields and excessive size fail rather than splitting. Exact zone capability .atomic and current account/lease are checked; scope-wide pending work, conflicts or busy synchronization prevent dispatch. Affected disposable replica rows and prior token/stage are invalidated before a single native request. Deletes may cascade, so any request that includes deletion invalidates the whole disposable zone replica, not the durable outbox or other scopes. Readback/reconciliation via refreshRecord(for:) or inbound-only refreshZone() is required after uncertainty or invalidation.
 
@@ -115,4 +137,4 @@ The full request is bounded to at most 100 combined records, with a 1 MiB conser
 
 ## Validation and limits
 
-The compiler verifies record IDs, CKRecord, async method signatures, CKDatabase result dictionaries, query cursor and zone-change tuple types against the deployed SDK; the same injected protocol call site compiles for both types. Synthetic tests verify unversioned offline copies, complete zero/missing fields, stale mutable witnesses, explicit creation absence, per-ID batch shape, all unsupported method guards, scope revocation, strict no-queue unknown outcome and no fabricated system metadata. A fake backend's synthetic change tag is intentionally rejected as genuine server metadata. Synthetic query fixtures verify exact forwarded sort/predicate/projection, order and per-ID failures, cache/outbox/token isolation, parameter/response scope validation, cancellation and offline errors. Only CloudKit can construct a genuine query cursor: identity/lease/projection registry is tested with opaque synthetic objects and native continuation signature is compiler-checked. Actual server pagination, full metadata round-trip, native conditional saves and signed network interoperability await separately approved disposable-development-zone verification.
+The compiler verifies record IDs, CKRecord, async method signatures, CKDatabase result dictionaries, query cursor and zone-change tuple types against the deployed SDK; the same injected protocol call site compiles for both types. Synthetic tests verify unversioned offline copies, complete zero/missing fields, stale mutable witnesses, explicit creation absence, per-ID batch shape, all unsupported method guards, scope revocation, strict no-queue unknown outcome and no fabricated system metadata. A fake backend's synthetic change tag is intentionally rejected as genuine server metadata. Synthetic query fixtures verify exact forwarded sort/predicate/projection, order and per-ID failures, cache/outbox/token isolation, parameter/response scope validation, cancellation and offline errors. Only CloudKit can construct a genuine query cursor: identity/lease/projection registry is tested with opaque synthetic objects and native continuation signature is compiler-checked. Prior native query/conditional-write interoperation was verified in an isolated Development probe; the new grouped write-back public path and its receipt/copy behavior are tested synthetically and still await separately approved signed Development verification.

@@ -2,7 +2,7 @@
 
 ## Scope and native engine choice
 
-Default read-only behavior is unchanged. An explicitly enabled write mode and a write-capable backend are both required to accept local complete absolute single-record saves. No hard deletion, offline atomic groups, transfer, cross-store transaction, increment/replay, or schema creation. The app decides record schema, fields, IDs and account management.
+Default read-only behavior is unchanged. An explicitly enabled write mode and a write-capable backend are both required to accept local complete absolute single-record saves. The independent grouped write-back opt-in accepts save-only atomic groups through the SDK-shaped facade. No offline hard deletion, transfer, cross-store transaction, increment/replay, or schema creation. The app decides record schema, fields, IDs and account management.
 
 Apple [CKDatabase.modifyRecords](https://developer.apple.com/documentation/cloudkit/ckdatabase/modifyrecords(saving:deleting:savepolicy:atomically:)) with [ifServerRecordUnchanged](https://developer.apple.com/documentation/cloudkit/ckmodifyrecordsoperation/recordsavepolicy/ifserverrecordunchanged) and atomically=true provides a one-record conditional save. Atomic changes must be supported by the zone; we never split a rejected operation or fall back to an unconditional save. A change-tag conditional save is not a CAS for ID-only deletion: hard delete is deliberately unsupported. The native write backend uses [encodeSystemFields](https://developer.apple.com/documentation/cloudkit/ckrecord/encodesystemfields(with:)) with secure coding and validates type, ID and original tag before rebuilding CKRecord; all supported fields are absolute, absent keys explicitly cleared. No synthetic server change tag; unknown/partial fields are rejected, not dropped. Existing v1/v2 complete replicas without system archives can queue an existing tag and obtain verified same-tag, same-field metadata in preflight.
 
@@ -10,7 +10,7 @@ Apple [CKDatabase.modifyRecords](https://developer.apple.com/documentation/cloud
 
 ## State machine and durable data
 
-Local SQLite v4 migrates the prior v3 pending_writes rows to unified FIFO groups and a verified member index. A singleton remains one group; a legacy attempted/conflicted head and successor tail become two exact revisions linked by a predecessor dependency. See [local group storage and synchronization](durable-atomic-group-storage.md) for migration, atomic admission and the internal whole-group transport. The public facade still does not admit multi-member offline writes. This is **user data**, not disposable cache. The latest durable draft is the effective working value. All enqueue/coalesce, ack+replica replacement+promotion and explicit discard are single transactions.
+Local SQLite v4 migrates the prior v3 pending_writes rows to unified FIFO groups and a verified member index. A singleton remains one group; a legacy attempted/conflicted head and successor tail become two exact revisions linked by a predecessor dependency. See [local group storage and synchronization](durable-atomic-group-storage.md) for migration, atomic admission and the internal whole-group transport. The public facade admits save-only multi-member offline writes only via explicit `atomicWriteBackGroups: .enabled`. This is **user data**, not disposable cache. The latest durable draft is the effective working value. All enqueue/coalesce, ack+replica replacement+promotion and explicit discard are single transactions.
 
 | Condition | Action |
 | --- | --- |
