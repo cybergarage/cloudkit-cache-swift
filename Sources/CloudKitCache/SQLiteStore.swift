@@ -668,8 +668,35 @@ final class SQLiteStore {
         projections(try readGroups(scope:scope))[id]
     }
 
-    // Phase 1 intentionally never dispatches an atomic multi-member group.
-    // Only the existing single-record synchronizer can select a ready singleton.
+    // The coordinator chooses the first dependency-ready group by local FIFO.
+    // Legacy singleton logic is kept separate; a multi-member group can never
+    // be returned by the singleton selector.
+    /// A later atomic group may depend on a chain of ordinary singleton
+    /// revisions. Such a chain cannot rebase that group from value equality
+    /// alone, even though legacy standalone singleton convergence is allowed.
+    func requiresCausalAck(scope:CacheScope,revision:UUID) throws -> Bool {
+        var reachable:Set<UUID>=[revision]
+        for stored in try readGroups(scope:scope) {
+            let group=stored.group
+            let depends=group.members.contains { member in
+                if case .after(let prior)=member.base {return reachable.contains(prior)}
+                return false
+            }
+            guard depends else {continue}
+            if group.members.count>1 {return true}
+            reachable.formUnion(group.members.map(\.mutation.revision))
+        }
+        return false
+    }
+
+    func groupMemberFailures(scope:CacheScope,groupID:UUID) throws -> [UUID:GroupMemberFailure]? {
+        try readGroups(scope:scope).first(where:{$0.group.id==groupID})?.group.memberFailures
+    }
+
+    func nextReadyGroup(scope:CacheScope) throws -> DurableWriteGroup? {
+        try readGroups(scope:scope).first(where:{$0.group.ready})?.group
+    }
+
     func nextPending(scope:CacheScope) throws -> OutboxEntry? {
         guard let stored=try readGroups(scope:scope).first(where:{$0.group.members.count==1 && $0.group.ready}),
               let member=stored.group.members.first,case .confirmed(let base)=member.base else {return nil}
@@ -798,14 +825,13 @@ final class SQLiteStore {
         }
     }
 
-    // Local phase-1 group state transitions. The currently shipped network
-    // synchronizer cannot call these for multi-member dispatch. They are
-    // independently tested for durable atomicity and dependency handling.
-    func markGroupAttempt(scope:CacheScope,groupID:UUID) throws -> [RecordSaveRequest] {
+    // Commit attempted state before dispatching the exact immutable group.
+    func markGroupAttempt(scope:CacheScope,groupID:UUID,expected:DurableWriteGroup?=nil) throws -> [RecordSaveRequest] {
         var requests:[RecordSaveRequest]=[]
         try transaction {
             let groups=try readGroups(scope:scope)
-            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1 else {throw CacheError.outboxChanged}
+            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1,
+                  expected == nil || stored.group == expected else {throw CacheError.outboxChanged}
             var group=stored.group;guard group.attempts<CloudKitCache.maximumSendAttempts,
                 try encodeGroup(group,scope:scope).count<=Self.maximumPayload else {throw CacheError.limitExceeded}
             for member in group.members {
@@ -818,20 +844,23 @@ final class SQLiteStore {
         return requests
     }
 
-    func markGroupConflict(scope:CacheScope,groupID:UUID,reason:WriteConflict) throws {
+    func markGroupConflict(scope:CacheScope,groupID:UUID,reason:WriteConflict,
+                           failures:[UUID:GroupMemberFailure]?=nil,expected:DurableWriteGroup?=nil) throws {
         try transaction {
             let groups=try readGroups(scope:scope)
-            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1 else {throw CacheError.outboxChanged}
-            var group=stored.group;group.state = .conflict(reason);try replaceGroup(scope:scope,stored:stored,group:group)
+            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1,
+                  expected == nil || stored.group == expected else {throw CacheError.outboxChanged}
+            var group=stored.group;group.state = .conflict(reason);group.memberFailures=failures;try replaceGroup(scope:scope,stored:stored,group:group)
         }
     }
 
     // Whole-group local ACK primitive, not a transport acknowledgment proof.
     // Caller must have independently verified every authoritative response.
-    func acknowledgeGroup(scope:CacheScope,groupID:UUID,snapshots:[RecordSnapshot],now:Date) throws {
+    func acknowledgeGroup(scope:CacheScope,groupID:UUID,snapshots:[RecordSnapshot],now:Date,expected:DurableWriteGroup?=nil) throws {
         try transaction {
             let groups=try readGroups(scope:scope)
-            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.state == .reconciling,stored.group.members.count>1 else {throw CacheError.outboxChanged}
+            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.state == .reconciling,stored.group.members.count>1,
+                  expected == nil || stored.group == expected else {throw CacheError.outboxChanged}
             try acknowledgeGroupInTransaction(scope:scope,groups:groups,stored:stored,snapshots:snapshots,now:now)
         }
     }

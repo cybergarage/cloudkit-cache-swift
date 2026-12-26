@@ -10,7 +10,7 @@ Apple [CKDatabase.modifyRecords](https://developer.apple.com/documentation/cloud
 
 ## State machine and durable data
 
-Local SQLite v4 migrates the prior v3 pending_writes rows to unified FIFO groups and a verified member index. A singleton remains one group; a legacy attempted/conflicted head and successor tail become two exact revisions linked by a predecessor dependency. See [local group storage](durable-atomic-group-storage.md) for migration, atomic admission and the deliberately disabled multi-member transport. This is **user data**, not disposable cache. The latest durable draft is the effective working value. All enqueue/coalesce, ack+replica replacement+promotion and explicit discard are single transactions.
+Local SQLite v4 migrates the prior v3 pending_writes rows to unified FIFO groups and a verified member index. A singleton remains one group; a legacy attempted/conflicted head and successor tail become two exact revisions linked by a predecessor dependency. See [local group storage and synchronization](durable-atomic-group-storage.md) for migration, atomic admission and the internal whole-group transport. The public facade still does not admit multi-member offline writes. This is **user data**, not disposable cache. The latest durable draft is the effective working value. All enqueue/coalesce, ack+replica replacement+promotion and explicit discard are single transactions.
 
 | Condition | Action |
 | --- | --- |
