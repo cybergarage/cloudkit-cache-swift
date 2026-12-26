@@ -6,10 +6,11 @@ import Foundation
 /// custom zone. The environment provider MUST attest the actual signed
 /// CloudKit environment; CloudKit has no public environment property on
 /// CKContainer or CKDatabase. Do not substitute a presumed environment.
-public struct NativeCloudKitReadBackend: ZoneDeltaBackend {
+public struct NativeCloudKitReadBackend: ZoneDeltaBackend, CloudQueryBackend {
     public let zoneTokenFormat = "apple.ckrecordzone-change-token.v1"
     private let container: CKContainer
     private let zoneID: CKRecordZone.ID
+    private let queryCursors = NativeQueryCursorRegistry()
     private let verifiedEnvironment: @Sendable () throws -> CloudEnvironment
 
     public init(container: CKContainer, zoneID: CKRecordZone.ID,
@@ -86,4 +87,69 @@ public struct NativeCloudKitReadBackend: ZoneDeltaBackend {
         }
     }
 
+    public func queryRecords(matching query: CKQuery, desiredKeys: [CKRecord.FieldKey]?,
+                             resultsLimit: Int, scope: CacheScope) async throws -> NativeQueryResult {
+        try validateProjection(desiredKeys)
+        let limit = try boundedQueryLimit(resultsLimit)
+        guard validIdentifier(query.recordType) else { throw CacheError.invalidIdentifier }
+        let captured = CKQuery(recordType: query.recordType, predicate: query.predicate)
+        captured.sortDescriptors = query.sortDescriptors
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        let result = try await container.privateCloudDatabase.records(
+            matching: captured, inZoneWith: zoneID, desiredKeys: desiredKeys, resultsLimit: limit)
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        try validateQueryPage(result, recordType: captured.recordType, limit: limit, scope: scope)
+        if let cursor = result.queryCursor {
+            await queryCursors.remember(cursor, binding: .init(scope: scope, lease: nil,
+                                  recordType: captured.recordType, desiredKeys: desiredKeys))
+        }
+        return result
+    }
+
+    public func queryRecords(continuingFrom cursor: CKQueryOperation.Cursor, desiredKeys: [CKRecord.FieldKey]?,
+                             resultsLimit: Int, scope: CacheScope) async throws -> NativeQueryResult {
+        try validateProjection(desiredKeys)
+        let limit = try boundedQueryLimit(resultsLimit)
+        let binding = try await queryCursors.require(cursor, scope: scope, desiredKeys: desiredKeys)
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        let result = try await container.privateCloudDatabase.records(
+            continuingMatchFrom: cursor, desiredKeys: desiredKeys, resultsLimit: limit)
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        try validateQueryPage(result, recordType: binding.recordType, limit: limit, scope: scope)
+        if let next = result.queryCursor { await queryCursors.remember(next, binding: binding) }
+        return result
+    }
+
+    public func projectedRecords(for ids: [RecordID], desiredKeys: [CKRecord.FieldKey],
+                                 scope: CacheScope) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
+        try validateProjection(desiredKeys)
+        guard ids.count <= CloudKitCache.maximumBatch else { throw CacheError.limitExceeded }
+        var distinct = Set<RecordID>()
+        for id in ids {
+            try id.validate(in: scope)
+            guard distinct.insert(id).inserted else { throw CacheError.duplicateIdentifier }
+        }
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        let result = try await container.privateCloudDatabase.records(for: ids.map(\.cloudKitID), desiredKeys: desiredKeys)
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        try validateProjectedResults(result, ids: ids, scope: scope)
+        return result
+    }
+
+    public func fetchRecordZone(scope: CacheScope) async throws -> CKRecordZone {
+        guard try await verifiedScope() == scope else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        let result = try await container.privateCloudDatabase.recordZone(for: zoneID)
+        guard try await verifiedScope() == scope,
+              sameBytes(result.zoneID.zoneName, scope.zoneName), sameBytes(result.zoneID.ownerName, scope.zoneOwnerName)
+        else { throw CacheError.scopeChanged }
+        try Task.checkCancellation()
+        return result
+    }
 }

@@ -44,8 +44,9 @@ The example assumes a full existing cached record. A cache miss is unknown, not 
 | --- | --- | --- |
 | record(for:), fetch(withRecordID:) | complete effective cache, unversioned copy, cacheMiss on unknown | authoritative online, genuine metadata; verified missing maps to unknownItem |
 | records(for:desiredKeys:) | up to 100 unique IDs, per-ID Result, nil desiredKeys | same bound, authoritative sequential reads, nil desiredKeys |
-| non-nil desiredKeys (including []) | notImplemented | notImplemented |
-| matching query / opaque cursor continuation | notImplemented | notImplemented |
+| records(for:desiredKeys:) non-nil (including []) | explicit native online projection, read-only | same |
+| matching query / opaque cursor continuation | explicit native online query, exact zone, up to 100 per page, read-only | same |
+| recordZone(for:) | explicit exact-zone online capability read | same |
 | recordZoneChanges(inZoneWith:since:desiredKeys:resultsLimit:) | notImplemented; single durable checkpoint owner | notImplemented |
 
 ### Writes
@@ -60,7 +61,34 @@ The example assumes a full existing cached record. A cache miss is unknown, not 
 | cross-zone, duplicate/overlapping IDs, unsupported values, limits | validation error before mutation | validation error before mutation |
 | zone/subscription administration, raw zone changes, unsupported SDK methods | notImplemented; no implicit native bypass | same |
 
-All modes use the exact private database/zone scope. Read-only injected cache rejects writes. Account/container status and system notifications remain original SDK APIs; no interception. See [Issue #9](https://github.com/cybergarage/cloudkit-cache-swift/issues/9) for planned online query/cursor/projection and zone capability read; these remain unimplemented in this write slice.
+All modes use the exact private database/zone scope. Read-only injected cache rejects writes. Account/container status and system notifications remain original SDK APIs; no interception. [Issue #9](https://github.com/cybergarage/cloudkit-cache-swift/issues/9) describes the design. Query/projection/capability read is now a distinct online read-only exception to cacheOnly; zone/subscription administration and independent raw zone token traversal remain unimplemented.
+
+## Scoped online queries and projection
+
+The native query overloads preserve Apple CKQuery predicate/sort parameters, CKRecord.ID and actual ordered per-ID Results, including native per-record errors and opaque cursor. The exact configured private custom-zone ID is mandatory; nil broad query is notImplemented and another zone/owner is invalidScope. Parameter bounds: positive explicit limits 1–100; the SDK maximumResults sentinel maps to 100, an intentional behavioral difference. No implicit paging, offline fallback, predicate interpreter or artificial query cursor.
+
+```swift
+let query = CKQuery(recordType: "Example", predicate: NSPredicate(value: true))
+query.sortDescriptors = [NSSortDescriptor(key: "count", ascending: false)]
+let page = try await db.records(matching: query, inZoneWith: zoneID,
+                                desiredKeys: ["count"], resultsLimit: 100)
+for (id, result) in page.matchResults {
+    // Actual SDK result for this ID, not a synthesized local overlay.
+    let item = try result.get()
+    print(id.recordName, item["count"] as Any)
+}
+if let cursor = page.queryCursor {
+    let more = try await db.records(continuingMatchFrom: cursor,
+                                    desiredKeys: ["count"], resultsLimit: 100)
+    // Handle more.matchResults and the next actual cursor.
+}
+```
+
+The native adapter and facade retain a bounded weak identity witness (up to 64 live cursors each). The exact original object, configured scope, and same ordered desiredKeys are required; the facade additionally requires the active issuing lease. Nil, empty and selected projection are distinct. A copied, persisted/recreated, foreign-facade/account, evicted or deactivated cursor is rejected as invalidQueryCursor rather than silently passed to another account/zone. Server-side cursor expiration and other native errors propagate subject to verified lease. There is no cursor persistence or fabricated cursor.
+
+A query is neither an exact record refresh nor a complete zone inventory, and cursor pages may be older than direct writes/delta. **Do not update the SQLite confirmed replica, outbox, absence proofs, or durable zone change token from queries.** Full or partial query results are returned as SDK records, including native supported values that are not representable in the replica. They have no write witness. To edit, get a fresh full exact-ID record via refreshRecord(for:) and edit that returned object. Queries never overlay pending values, classify a missing search match as confirmed absence, or delete a cached record. Non-nil desiredKeys on records(for:desiredKeys:) uses one native online projected batch, same read-only contract; nil preserves existing complete policy-driven batch behavior. A query/partial batch is online-only even with cacheOnly. Exact recordZone(for:) returns genuine native capability metadata without creating/deleting a zone.
+
+The existing coordinator serializes these read requests with refresh and outbound sync, checks active identity immediately before/after the native result, rejects out-of-scope/malformed responses, and suppresses results for a cancelled or superseded lease. Local-only pending values may still be accepted independently by write-back while a query awaits its server result; no query cache mutation can overwrite them. An already opted-in local save or explicit sync opportunity deferred by a read fence resumes once when that fence releases; a query alone never initiates upload. See Apple's [query](https://developer.apple.com/documentation/cloudkit/ckdatabase/records(matching:inzonewith:desiredkeys:resultslimit:)), [continuation](https://developer.apple.com/documentation/cloudkit/ckdatabase/records(continuingmatchfrom:desiredkeys:resultslimit:)), [batch records](https://developer.apple.com/documentation/cloudkit/ckdatabase/records(for:desiredkeys:)), and [results limit](https://developer.apple.com/documentation/cloudkit/ckqueryoperation/resultsLimit) API descriptions.
 
 ## Online atomic operations
 
@@ -87,4 +115,4 @@ The full request is bounded to at most 100 combined records, with a 1 MiB conser
 
 ## Validation and limits
 
-The compiler verifies record IDs, CKRecord, async method signatures, CKDatabase result dictionaries, query cursor and zone-change tuple types against the deployed SDK; the same injected protocol call site compiles for both types. Synthetic tests verify unversioned offline copies, complete zero/missing fields, stale mutable witnesses, explicit creation absence, per-ID batch shape, all unsupported method guards, scope revocation, strict no-queue unknown outcome and no fabricated system metadata. A fake backend's synthetic change tag is intentionally rejected as genuine server metadata. Real signed server metadata round-trip, any actual CloudKit server conditional save or network semantics await separately approved disposable-development-zone verification.
+The compiler verifies record IDs, CKRecord, async method signatures, CKDatabase result dictionaries, query cursor and zone-change tuple types against the deployed SDK; the same injected protocol call site compiles for both types. Synthetic tests verify unversioned offline copies, complete zero/missing fields, stale mutable witnesses, explicit creation absence, per-ID batch shape, all unsupported method guards, scope revocation, strict no-queue unknown outcome and no fabricated system metadata. A fake backend's synthetic change tag is intentionally rejected as genuine server metadata. Synthetic query fixtures verify exact forwarded sort/predicate/projection, order and per-ID failures, cache/outbox/token isolation, parameter/response scope validation, cancellation and offline errors. Only CloudKit can construct a genuine query cursor: identity/lease/projection registry is tested with opaque synthetic objects and native continuation signature is compiler-checked. Actual server pagination, full metadata round-trip, native conditional saves and signed network interoperability await separately approved disposable-development-zone verification.
