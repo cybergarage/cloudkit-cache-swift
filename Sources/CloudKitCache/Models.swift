@@ -8,6 +8,7 @@ public enum CacheError: Error, Equatable, Sendable {
     case invalidScope, unverifiedScope, scopeChanged, invalidIdentifier
     case incompleteRecord, unsupportedField(String), invalidRecord, duplicateIdentifier
     case limitExceeded, refreshInProgress, insecureFile, incompatibleStore, corruptedStore
+    case deltaUnsupported, invalidToken, tokenFormatMismatch, checkpointChanged, stalledPage
     case databaseFailure(Int32)
 }
 
