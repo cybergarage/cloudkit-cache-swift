@@ -511,7 +511,7 @@ public actor CloudKitCache {
     /// server replica. Existing cachedRecord remains confirmed-replica-only.
     public func record(id: RecordID, session: CacheSession) throws -> LocalRecord {
         try verify(session); try id.validate(in: session.scope)
-        if let entry = try store.pending(scope: session.scope, id: id) { return .pending(entry.projection) }
+        if let pending = try store.pendingProjection(scope: session.scope, id: id) { return .pending(pending) }
         return .confirmed(try cachedRecord(id: id, session: session))
     }
 

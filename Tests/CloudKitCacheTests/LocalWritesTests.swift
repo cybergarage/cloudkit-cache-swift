@@ -383,7 +383,7 @@ final class LocalWritesTests: XCTestCase {
         let cache = try cache(url, fixture), lease = try await cache.activate(expected: s)
         _ = try await cache.refresh(id: original.id, session: lease)
         let receipt = try await cache.save(draft(original, 13), completeness: .complete, session: lease)
-        try executeSyntheticSQL("CREATE TRIGGER synthetic_ack_failure BEFORE DELETE ON pending_writes BEGIN SELECT RAISE(ABORT,'synthetic'); END;", at: url)
+        try executeSyntheticSQL("CREATE TRIGGER synthetic_ack_failure BEFORE DELETE ON pending_groups BEGIN SELECT RAISE(ABORT,'synthetic'); END;", at: url)
         do { _ = try await cache.synchronize(session: lease); XCTFail("Expected local atomic failure") } catch {}
         let stillPending = try await pending(cache, original.id, lease)
         XCTAssertEqual(stillPending.revision, receipt.revision); XCTAssertEqual(stillPending.state, .reconciling)
@@ -400,12 +400,13 @@ final class LocalWritesTests: XCTestCase {
 
     func testExistingV2ReplicaMigratesRetainingItsRecords() async throws {
         let s = try scope(), fixture = WriteFixture(scope: s), original = row(scope: s), url = try temp()
-        let initial = try cache(url, fixture), lease = try await initial.activate(expected: s)
+        var initial: CloudKitCache? = try cache(url, fixture)
+        let lease = try await initial!.activate(expected:s)
         await fixture.seed(original, scope: s)
-        _ = try await initial.refresh(id: original.id, session: lease)
-        await initial.deactivate()
+        _ = try await initial!.refresh(id: original.id, session: lease)
+        await initial!.deactivate(); initial = nil
         // Recreate the previous local format in this disposable fixture.
-        try executeSyntheticSQL("DROP TABLE pending_writes; PRAGMA user_version=2;", at: url)
+        try executeSyntheticSQL("DROP TABLE pending_members; DROP TABLE pending_groups; PRAGMA user_version=2;", at: url)
         let migrated = try cache(url, fixture), next = try await migrated.activate(expected: s)
         let preserved = try await confirmed(migrated, original.id, next)
         XCTAssertEqual(preserved, original)

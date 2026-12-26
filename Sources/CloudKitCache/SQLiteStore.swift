@@ -61,7 +61,7 @@ final class SQLiteStore {
             }
             let version = try scalar("PRAGMA user_version")
             guard try scalar("PRAGMA application_id") == Self.applicationID,
-                  (1...3).contains(version) else { throw CacheError.incompatibleStore }
+                  (1...4).contains(version) else { throw CacheError.incompatibleStore }
             let check = try statement("PRAGMA quick_check(1)")
             defer { sqlite3_finalize(check) }
             guard sqlite3_step(check) == SQLITE_ROW, text(check, 0) == "ok",
@@ -70,8 +70,19 @@ final class SQLiteStore {
             // are recovered only by SQLite after owner/regular-file validation.
             try execute("PRAGMA journal_mode=DELETE")
             try execute("PRAGMA synchronous=FULL")
-            if version == 1 { try migrateToZoneCache() }
-            if version <= 2 { try migrateToOutbox() }
+            if version < 4 {
+                // Never migrate a local format while an older owner can still
+                // write its v3 rows. Downgrade to the requested shared lock only
+                // after the migration is committed. A failed upgrade stops.
+                guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw CacheError.storeInUse }
+                let actualVersion = try scalar("PRAGMA user_version")
+                if actualVersion == 1 { try migrateToZoneCache() }
+                if actualVersion <= 2 { try migrateToOutbox() }
+                try migrateToGroups()
+                if !exclusiveOwner {
+                    guard flock(fd, LOCK_SH | LOCK_NB) == 0 else { throw CacheError.storeInUse }
+                }
+            }
         } catch {
             sqlite3_close(opened)
             db = nil
@@ -126,7 +137,7 @@ final class SQLiteStore {
             guard count == 100, Array(header.prefix(16)) == Array("SQLite format 3\0".utf8) else { throw CacheError.corruptedStore }
             let application = header[68..<72].reduce(Int64(0)) { ($0 << 8) | Int64($1) }
             let version = header[60..<64].reduce(Int64(0)) { ($0 << 8) | Int64($1) }
-            guard application == Self.applicationID, (1...3).contains(version), header[18] == 1, header[19] == 1 else { throw CacheError.incompatibleStore }
+            guard application == Self.applicationID, (1...4).contains(version), header[18] == 1, header[19] == 1 else { throw CacheError.incompatibleStore }
         } else {
             let fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, mode_t(0o600))
             guard fd >= 0 else { throw CacheError.insecureFile }
@@ -452,223 +463,442 @@ final class SQLiteStore {
         }
     }
 
-    private func decodeOutbox(_ s: OpaquePointer, scope: CacheScope) throws -> OutboxEntry {
-        guard let name = text(s, 0), let type = text(s, 1),
-              sqlite3_column_type(s, 2) == SQLITE_INTEGER, sqlite3_column_type(s, 3) == SQLITE_BLOB else {
-            throw CacheError.corruptedStore
+    private struct StoredGroup {
+        let sequence: Int64
+        var group: DurableWriteGroup
+    }
+    // v3 supports 100 distinct records each with a possibly attempted head
+    // and latest tail. Retain all of them, including at the old size limit.
+    private static let maximumGroupMembersPerScope = CloudKitCache.maximumPendingRecords * 2
+    private static let maximumGroupScopeBytes = maximumOutboxScopeBytes + 1_048_576
+
+    private func migrateToGroups() throws {
+        try transaction {
+            let version = try scalar("PRAGMA user_version")
+            if version == 4 { return }
+            guard version == 3 else { throw CacheError.incompatibleStore }
+            try execute("""
+                CREATE TABLE pending_groups(
+                  sequence INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+                  group_id TEXT NOT NULL, state INTEGER NOT NULL, payload BLOB NOT NULL,
+                  UNIQUE(scope,group_id)
+                )
+                """)
+            try execute("""
+                CREATE TABLE pending_members(
+                  sequence INTEGER NOT NULL, scope TEXT NOT NULL, record_name TEXT NOT NULL,
+                  record_type TEXT NOT NULL, revision TEXT NOT NULL,
+                  PRIMARY KEY(sequence,record_name), UNIQUE(scope,revision)
+                ) WITHOUT ROWID
+                """)
+            try execute("CREATE INDEX pending_member_latest ON pending_members(scope,record_name,sequence)")
+            try execute("CREATE INDEX pending_member_type ON pending_members(scope,record_type,record_name)")
+            try execute("CREATE INDEX pending_group_scope ON pending_groups(scope,sequence)")
+            // Stream legacy rows in stable scope/record order. The old scope
+            // key is a hash, not a recoverable account identifier. Validate
+            // structural identity using the row's own zone/owner; later reads
+            // additionally validate against the actual verified session.
+            let query = try statement("SELECT scope,record_name,record_type,head_state,payload FROM pending_writes ORDER BY scope,record_name")
+            defer { sqlite3_finalize(query) }
+            var previousScope: String?, previousZone: (String,String)?, records = 0, bytes = 0
+            while true {
+                let rc = sqlite3_step(query); if rc == SQLITE_DONE { break }; try require(rc, SQLITE_ROW)
+                guard let scopeKey = text(query,0), scopeKey.count == 64,
+                      scopeKey.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                      let name = text(query,1), let type = text(query,2),
+                      sqlite3_column_type(query,3) == SQLITE_INTEGER, sqlite3_column_type(query,4) == SQLITE_BLOB else { throw CacheError.corruptedStore }
+                let n = Int(sqlite3_column_bytes(query,4))
+                guard n > 0, n <= Self.maximumOutboxRecordBytes, let ptr = sqlite3_column_blob(query,4) else { throw CacheError.corruptedStore }
+                if previousScope != scopeKey { previousScope = scopeKey; previousZone = nil; records = 0; bytes = 0 }
+                records += 1; bytes += n
+                guard records <= CloudKitCache.maximumPendingRecords, bytes <= Self.maximumOutboxScopeBytes else { throw CacheError.corruptedStore }
+                let entry: OutboxEntry
+                do { entry = try decoder.decode(OutboxEntry.self,from:Data(bytes:ptr,count:n)) } catch { throw CacheError.corruptedStore }
+                let id = entry.head.mutation.draft.id
+                if let prior = previousZone {
+                    guard sameBytes(prior.0,id.zoneName),sameBytes(prior.1,id.zoneOwnerName) else {throw CacheError.corruptedStore}
+                } else {previousZone=(id.zoneName,id.zoneOwnerName)}
+                let structuralScope = try CacheScope(container:"migration",environment:.development,accountRecordName:"migration",zoneName:id.zoneName,zoneOwnerName:id.zoneOwnerName)
+                try entry.validate(in:structuralScope)
+                guard sameBytes(name,id.recordName),sameBytes(type,entry.head.mutation.draft.recordType), entry.stateCode == sqlite3_column_int(query,3) else { throw CacheError.corruptedStore }
+                let head = DurableWriteGroup(id:UUID(),members:[.init(mutation:entry.head.mutation,base:.confirmed(entry.head.base))],state:entry.head.state,attempts:entry.head.attempts)
+                _ = try insertGroup(scopeKey:scopeKey,group:head,scope:structuralScope)
+                if let tail = entry.tail {
+                    let successor = DurableWriteGroup(id:UUID(),members:[.init(mutation:tail,base:.after(entry.head.mutation.revision))],state:.queued,attempts:0)
+                    _ = try insertGroup(scopeKey:scopeKey,group:successor,scope:structuralScope)
+                }
+            }
+            try execute("DROP TABLE pending_writes")
+            try execute("PRAGMA user_version=4")
         }
-        let code = sqlite3_column_int(s, 2)
-        let count = Int(sqlite3_column_bytes(s, 3))
-        guard count > 0, count <= Self.maximumOutboxRecordBytes,
-              let bytes = sqlite3_column_blob(s, 3) else { throw CacheError.corruptedStore }
-        do {
-            let entry = try decoder.decode(OutboxEntry.self, from: Data(bytes: bytes, count: count))
-            try entry.validate(in: scope)
-            guard sameBytes(entry.latest.draft.id.recordName, name), sameBytes(entry.latest.draft.recordType, type),
-                  entry.stateCode == code else { throw CacheError.corruptedStore }
-            return entry
-        } catch { throw CacheError.corruptedStore }
     }
 
-    func pending(scope: CacheScope, id: RecordID) throws -> OutboxEntry? {
-        let s = try statement("SELECT record_name,record_type,head_state,payload FROM pending_writes WHERE scope=? AND record_name=?")
-        defer { sqlite3_finalize(s) }
-        try bind(scope.storageKey, to: 1, s); try bind(id.recordName, to: 2, s)
-        let rc = sqlite3_step(s)
-        if rc == SQLITE_DONE { return nil }
-        try require(rc, SQLITE_ROW)
-        let entry = try decodeOutbox(s, scope: scope)
-        try require(sqlite3_step(s), SQLITE_DONE)
-        return entry
-    }
-
-    func nextPending(scope: CacheScope) throws -> OutboxEntry? {
-        let s = try statement("""
-            SELECT record_name,record_type,head_state,payload FROM pending_writes
-            WHERE scope=? AND head_state != 2 ORDER BY record_name LIMIT 1
-            """)
-        defer { sqlite3_finalize(s) }
-        try bind(scope.storageKey, to: 1, s)
-        let rc = sqlite3_step(s)
-        if rc == SQLITE_DONE { return nil }
-        try require(rc, SQLITE_ROW)
-        return try decodeOutbox(s, scope: scope)
-    }
-
-    func pendingCounts(scope: CacheScope) throws -> (count: Int, conflicts: Int) {
-        let s = try statement("SELECT count(*),coalesce(sum(CASE WHEN head_state=2 THEN 1 ELSE 0 END),0) FROM pending_writes WHERE scope=?")
-        defer { sqlite3_finalize(s) }
-        try bind(scope.storageKey, to: 1, s); try require(sqlite3_step(s), SQLITE_ROW)
-        return (Int(sqlite3_column_int64(s, 0)), Int(sqlite3_column_int64(s, 1)))
-    }
-
-    private func writeOutbox(scope: CacheScope, entry: OutboxEntry) throws {
-        try entry.validate(in: scope)
-        let data = try encoder.encode(entry)
+    private func encodeGroup(_ group: DurableWriteGroup, scope: CacheScope) throws -> Data {
+        try group.validate(in:scope)
+        let data = try encoder.encode(group)
         guard data.count <= Self.maximumOutboxRecordBytes else { throw CacheError.limitExceeded }
-        let id = entry.latest.draft.id
-        let budget = try statement("SELECT count(*),coalesce(sum(length(payload)),0) FROM pending_writes WHERE scope=? AND record_name != ?")
-        defer { sqlite3_finalize(budget) }
-        try bind(scope.storageKey, to: 1, budget); try bind(id.recordName, to: 2, budget)
-        try require(sqlite3_step(budget), SQLITE_ROW)
-        let otherCount = sqlite3_column_int64(budget, 0), otherBytes = sqlite3_column_int64(budget, 1)
-        guard otherCount < Int64(CloudKitCache.maximumPendingRecords),
-              otherBytes <= Int64(Self.maximumOutboxScopeBytes - data.count) else { throw CacheError.limitExceeded }
-        let s = try statement("""
-            INSERT INTO pending_writes(scope,record_name,record_type,head_state,payload) VALUES(?,?,?,?,?)
-            ON CONFLICT(scope,record_name) DO UPDATE SET record_type=excluded.record_type,
-            head_state=excluded.head_state,payload=excluded.payload
-            """)
-        defer { sqlite3_finalize(s) }
-        try bind(scope.storageKey, to: 1, s); try bind(id.recordName, to: 2, s)
-        try bind(entry.latest.draft.recordType, to: 3, s)
-        try require(sqlite3_bind_int(s, 4, entry.stateCode))
-        try require(data.withUnsafeBytes { sqlite3_bind_blob(s, 5, $0.baseAddress, Int32(data.count), transient) })
-        try require(sqlite3_step(s), SQLITE_DONE)
+        return data
     }
 
-    private func removeOutbox(scope: CacheScope, id: RecordID) throws {
-        let s = try statement("DELETE FROM pending_writes WHERE scope=? AND record_name=?")
-        defer { sqlite3_finalize(s) }
-        try bind(scope.storageKey, to: 1, s); try bind(id.recordName, to: 2, s)
-        try require(sqlite3_step(s), SQLITE_DONE)
+    private func insertMemberIndex(scopeKey:String, sequence:Int64, members:[GroupMember]) throws {
+        let stmt = try statement("INSERT INTO pending_members(sequence,scope,record_name,record_type,revision) VALUES(?,?,?,?,?)")
+        defer { sqlite3_finalize(stmt) }
+        for member in members {
+            try require(sqlite3_bind_int64(stmt,1,sequence));try bind(scopeKey,to:2,stmt)
+            try bind(member.mutation.draft.id.recordName,to:3,stmt);try bind(member.mutation.draft.recordType,to:4,stmt)
+            try bind(member.mutation.revision.uuidString,to:5,stmt)
+            try require(sqlite3_step(stmt),SQLITE_DONE);try require(sqlite3_reset(stmt));try require(sqlite3_clear_bindings(stmt))
+        }
     }
 
-    func checkExpectation(scope: CacheScope, id: RecordID, expectation: LocalSaveExpectation, absent: Bool) throws {
-        let entry = try pending(scope: scope, id: id)
+    private func insertGroup(scopeKey:String,group:DurableWriteGroup,scope:CacheScope) throws -> Int64 {
+        let data = try encodeGroup(group,scope:scope)
+        let stmt = try statement("INSERT INTO pending_groups(scope,group_id,state,payload) VALUES(?,?,?,?)")
+        defer { sqlite3_finalize(stmt) }
+        try bind(scopeKey,to:1,stmt);try bind(group.id.uuidString,to:2,stmt);try require(sqlite3_bind_int(stmt,3,group.stateCode))
+        try require(data.withUnsafeBytes { sqlite3_bind_blob(stmt,4,$0.baseAddress,Int32(data.count),transient) })
+        try require(sqlite3_step(stmt),SQLITE_DONE)
+        let sequence = sqlite3_last_insert_rowid(db)
+        try insertMemberIndex(scopeKey:scopeKey,sequence:sequence,members:group.members)
+        return sequence
+    }
+
+    private func replaceGroup(scope:CacheScope,stored:StoredGroup,group:DurableWriteGroup) throws {
+        guard group.id == stored.group.id else { throw CacheError.outboxChanged }
+        let data = try encodeGroup(group,scope:scope)
+        let stmt = try statement("UPDATE pending_groups SET state=?,payload=? WHERE sequence=? AND scope=? AND group_id=?")
+        defer { sqlite3_finalize(stmt) }
+        try require(sqlite3_bind_int(stmt,1,group.stateCode));try require(data.withUnsafeBytes { sqlite3_bind_blob(stmt,2,$0.baseAddress,Int32(data.count),transient) })
+        try require(sqlite3_bind_int64(stmt,3,stored.sequence));try bind(scope.storageKey,to:4,stmt);try bind(group.id.uuidString,to:5,stmt)
+        try require(sqlite3_step(stmt),SQLITE_DONE);guard sqlite3_changes(db)==1 else { throw CacheError.outboxChanged }
+        try deleteMemberIndex(scope:scope,sequence:stored.sequence)
+        try insertMemberIndex(scopeKey:scope.storageKey,sequence:stored.sequence,members:group.members)
+    }
+
+    private func deleteMemberIndex(scope:CacheScope,sequence:Int64) throws {
+        let stmt = try statement("DELETE FROM pending_members WHERE sequence=? AND scope=?")
+        defer { sqlite3_finalize(stmt) }
+        try require(sqlite3_bind_int64(stmt,1,sequence));try bind(scope.storageKey,to:2,stmt);try require(sqlite3_step(stmt),SQLITE_DONE)
+    }
+
+    private func removeGroup(scope:CacheScope,stored:StoredGroup) throws {
+        try deleteMemberIndex(scope:scope,sequence:stored.sequence)
+        let stmt = try statement("DELETE FROM pending_groups WHERE sequence=? AND scope=? AND group_id=?")
+        defer { sqlite3_finalize(stmt) }
+        try require(sqlite3_bind_int64(stmt,1,stored.sequence));try bind(scope.storageKey,to:2,stmt);try bind(stored.group.id.uuidString,to:3,stmt)
+        try require(sqlite3_step(stmt),SQLITE_DONE);guard sqlite3_changes(db)==1 else { throw CacheError.outboxChanged }
+    }
+
+    private struct MemberIndex: Hashable {
+        let sequence:Int64, name:String, type:String, revision:UUID
+        static func ==(lhs:Self,rhs:Self)->Bool {lhs.sequence==rhs.sequence && sameBytes(lhs.name,rhs.name) && sameBytes(lhs.type,rhs.type) && lhs.revision==rhs.revision}
+        func hash(into h:inout Hasher){h.combine(sequence);h.combine(Data(name.utf8));h.combine(Data(type.utf8));h.combine(revision)}
+    }
+
+    private func withReadSnapshot<T>(_ work: () throws -> T) throws -> T {
+        if sqlite3_get_autocommit(db) == 0 { return try work() }
+        try execute("BEGIN")
+        do { let result = try work(); try execute("COMMIT"); return result }
+        catch { try? execute("ROLLBACK"); throw error }
+    }
+
+    private func readGroups(scope:CacheScope) throws -> [StoredGroup] {
+        try withReadSnapshot { try readGroupsInTransaction(scope:scope) }
+    }
+
+    private func readGroupsInTransaction(scope:CacheScope) throws -> [StoredGroup] {
+        let stmt = try statement("SELECT sequence,group_id,state,payload FROM pending_groups WHERE scope=? ORDER BY sequence")
+        defer { sqlite3_finalize(stmt) };try bind(scope.storageKey,to:1,stmt)
+        var groups:[StoredGroup]=[], index=Set<MemberIndex>(), latest:[RecordID:(UUID,String)]=[:], revisions=Set<UUID>(), bytes=0
+        while true {
+            let rc=sqlite3_step(stmt);if rc==SQLITE_DONE{break};try require(rc,SQLITE_ROW)
+            let sequence=sqlite3_column_int64(stmt,0), n=Int(sqlite3_column_bytes(stmt,3))
+            guard sequence>0,let gid=text(stmt,1),let id=UUID(uuidString:gid),gid==id.uuidString,
+                  sqlite3_column_type(stmt,2)==SQLITE_INTEGER,sqlite3_column_type(stmt,3)==SQLITE_BLOB,
+                  n>0,n<=Self.maximumOutboxRecordBytes,let ptr=sqlite3_column_blob(stmt,3) else {throw CacheError.corruptedStore}
+            bytes += n;guard bytes<=Self.maximumGroupScopeBytes else {throw CacheError.corruptedStore}
+            let group:DurableWriteGroup
+            do {group=try decoder.decode(DurableWriteGroup.self,from:Data(bytes:ptr,count:n));try group.validate(in:scope)} catch {throw CacheError.corruptedStore}
+            guard group.id==id,group.stateCode==sqlite3_column_int(stmt,2) else {throw CacheError.corruptedStore}
+            for member in group.members {
+                let draft=member.mutation.draft,rev=member.mutation.revision
+                guard revisions.insert(rev).inserted else {throw CacheError.corruptedStore}
+                switch member.base {
+                case .after(let previous):guard let prior=latest[draft.id],prior.0==previous,sameBytes(prior.1,draft.recordType) else {throw CacheError.corruptedStore}
+                case .confirmed:guard latest[draft.id]==nil else {throw CacheError.corruptedStore}
+                }
+                latest[draft.id]=(rev,draft.recordType)
+                index.insert(.init(sequence:sequence,name:draft.id.recordName,type:draft.recordType,revision:rev))
+            }
+            guard index.count<=Self.maximumGroupMembersPerScope,latest.count<=CloudKitCache.maximumPendingRecords else {throw CacheError.corruptedStore}
+            groups.append(.init(sequence:sequence,group:group))
+        }
+        let members=try statement("SELECT sequence,record_name,record_type,revision FROM pending_members WHERE scope=?")
+        defer{sqlite3_finalize(members)};try bind(scope.storageKey,to:1,members)
+        while true {
+            let rc=sqlite3_step(members);if rc==SQLITE_DONE{break};try require(rc,SQLITE_ROW)
+            guard let name=text(members,1),let type=text(members,2),let rev=text(members,3),let revision=UUID(uuidString:rev),rev==revision.uuidString,
+                  index.remove(.init(sequence:sqlite3_column_int64(members,0),name:name,type:type,revision:revision)) != nil else {throw CacheError.corruptedStore}
+        }
+        guard index.isEmpty else {throw CacheError.corruptedStore}
+        return groups
+    }
+
+    private func projections(_ groups:[StoredGroup])->[RecordID:PendingRecord] {
+        var result:[RecordID:PendingRecord]=[:], states:[UUID:PendingState]=[:]
+        for stored in groups {
+            let group=stored.group
+            var state=group.state
+            for member in group.members {
+                if case .after(let prior)=member.base,let previous=states[prior] {
+                    if case .conflict=previous {state=previous;break}
+                    if previous == .reconciling {state = .reconciling}
+                }
+            }
+            for member in group.members {
+                let mutation=member.mutation
+                states[mutation.revision]=state
+                result[mutation.draft.id] = .init(draft:mutation.draft,revision:mutation.revision,state:state)
+            }
+        }
+        return result
+    }
+
+    func pendingProjection(scope:CacheScope,id:RecordID) throws -> PendingRecord? {
+        projections(try readGroups(scope:scope))[id]
+    }
+
+    // Phase 1 intentionally never dispatches an atomic multi-member group.
+    // Only the existing single-record synchronizer can select a ready singleton.
+    func nextPending(scope:CacheScope) throws -> OutboxEntry? {
+        guard let stored=try readGroups(scope:scope).first(where:{$0.group.members.count==1 && $0.group.ready}),
+              let member=stored.group.members.first,case .confirmed(let base)=member.base else {return nil}
+        return .init(head:.init(mutation:member.mutation,base:base,state:stored.group.state,attempts:stored.group.attempts))
+    }
+
+    func pendingCounts(scope:CacheScope) throws -> (count:Int,conflicts:Int) {
+        let values=projections(try readGroups(scope:scope)).values
+        return (values.count,values.reduce(0){n,v in if case .conflict=v.state{return n+1};return n})
+    }
+
+    private func latestMember(_ groups:[StoredGroup],id:RecordID)->(StoredGroup,GroupMember)? {
+        for stored in groups.reversed() {if let member=stored.group.members.first(where:{$0.mutation.draft.id==id}){return(stored,member)}}
+        return nil
+    }
+
+    private func checkExpectation(scope:CacheScope,id:RecordID,expectation:LocalSaveExpectation,absent:Bool,groups:[StoredGroup]) throws {
+        let previous=latestMember(groups,id:id)
         switch expectation {
-        case .pending(let revision):
-            guard entry?.latest.revision == revision else { throw CacheError.staleLocalRevision }
-        case .confirmed(let tag):
-            guard entry == nil, let current = try record(scope: scope, id: id)?.snapshot.changeTag,
-                  sameBytes(current, tag) else { throw CacheError.staleLocalRevision }
-        case .absent:
-            guard entry == nil, try record(scope: scope, id: id) == nil, absent else { throw CacheError.unverifiedWriteBase }
+        case .pending(let revision):guard previous?.1.mutation.revision==revision else {throw CacheError.staleLocalRevision}
+        case .confirmed(let tag):guard previous==nil,let current=try record(scope:scope,id:id)?.snapshot.changeTag,sameBytes(current,tag) else {throw CacheError.staleLocalRevision}
+        case .absent:guard previous==nil,try record(scope:scope,id:id)==nil,absent else {throw CacheError.unverifiedWriteBase}
         }
     }
 
-    func enqueue(scope: CacheScope, draft: RecordDraft, confirmedAbsent: Bool, expectation: LocalSaveExpectation?) throws -> SaveReceipt {
-        let mutation = PendingMutation(revision: UUID(), draft: draft)
-        // Bound the user value itself separately from the envelope/base.
-        guard try encoder.encode(draft).count <= Self.maximumPayload else { throw CacheError.limitExceeded }
+    func checkExpectation(scope:CacheScope,id:RecordID,expectation:LocalSaveExpectation,absent:Bool) throws {
+        try checkExpectation(scope:scope,id:id,expectation:expectation,absent:absent,groups:readGroups(scope:scope))
+    }
+
+    private func baseFor(scope:CacheScope,draft:RecordDraft,confirmedAbsent:Bool,groups:[StoredGroup]) throws -> GroupSaveBase {
+        if let (_,prior)=latestMember(groups,id:draft.id) {
+            guard sameBytes(prior.mutation.draft.recordType,draft.recordType) else {throw CacheError.invalidRecord}
+            return .after(prior.mutation.revision)
+        }
+        if let current=try record(scope:scope,id:draft.id)?.snapshot {
+            guard sameBytes(current.recordType,draft.recordType),current.changeTag != nil else {throw CacheError.unverifiedWriteBase}
+            return .confirmed(.existing(current))
+        }
+        guard confirmedAbsent else {throw CacheError.unverifiedWriteBase}
+        return .confirmed(.confirmedAbsent)
+    }
+
+    private func validateBudget(scope:CacheScope,groups:[StoredGroup]) throws {
+        var participants=0,bytes=0,ids=Set<RecordID>()
+        for entry in groups {participants += entry.group.members.count;bytes += try encodeGroup(entry.group,scope:scope).count;ids.formUnion(entry.group.members.map{ $0.mutation.draft.id })}
+        guard participants<=Self.maximumGroupMembersPerScope,bytes<=Self.maximumGroupScopeBytes,ids.count<=CloudKitCache.maximumPendingRecords else {throw CacheError.limitExceeded}
+    }
+
+    func enqueue(scope:CacheScope,draft:RecordDraft,confirmedAbsent:Bool,expectation:LocalSaveExpectation?) throws -> SaveReceipt {
+        let mutation=PendingMutation(revision:UUID(),draft:draft)
+        guard try encoder.encode(draft).count<=Self.maximumPayload else {throw CacheError.limitExceeded}
         try transaction {
-            if let expectation { try checkExpectation(scope: scope, id: draft.id, expectation: expectation, absent: confirmedAbsent) }
-            let entry: OutboxEntry
-            if var existing = try pending(scope: scope, id: draft.id) {
-                guard sameBytes(existing.latest.draft.recordType, draft.recordType) else { throw CacheError.invalidRecord }
-                if existing.head.state == .queued {
-                    // Only a never-dispatched absolute value can be superseded.
-                    existing.head = .init(mutation: mutation, base: existing.head.base, state: .queued, attempts: 0)
-                    existing.tail = nil
-                } else {
-                    // Do not alter the head already sent (or conflicted).
-                    existing.tail = mutation
-                }
-                entry = existing
+            var groups=try readGroups(scope:scope)
+            if let expectation {try checkExpectation(scope:scope,id:draft.id,expectation:expectation,absent:confirmedAbsent,groups:groups)}
+            if let (prior,member)=latestMember(groups,id:draft.id),prior.group.members.count==1,prior.group.state == .queued {
+                // The latest never-dispatched singleton has no descendants
+                // for its only ID. Preserve v3 coalescing, including tail.
+                guard sameBytes(member.mutation.draft.recordType,draft.recordType) else {throw CacheError.invalidRecord}
+                var replacement=prior.group;replacement.members=[.init(mutation:mutation,base:member.base)]
+                guard let i=groups.firstIndex(where:{$0.sequence==prior.sequence}) else {throw CacheError.corruptedStore}
+                groups[i].group=replacement;try validateBudget(scope:scope,groups:groups)
+                try replaceGroup(scope:scope,stored:prior,group:replacement)
             } else {
-                let base: SaveBase
-                if let current = try record(scope: scope, id: draft.id)?.snapshot {
-                    guard sameBytes(current.recordType, draft.recordType), current.changeTag != nil else {
-                        throw CacheError.unverifiedWriteBase
-                    }
-                    base = .existing(current)
-                } else {
-                    guard confirmedAbsent else { throw CacheError.unverifiedWriteBase }
-                    base = .confirmedAbsent
+                let base=try baseFor(scope:scope,draft:draft,confirmedAbsent:confirmedAbsent,groups:groups)
+                let group=DurableWriteGroup(id:UUID(),members:[.init(mutation:mutation,base:base)],state:.queued,attempts:0)
+                try validateBudget(scope:scope,groups:groups + [.init(sequence:0,group:group)])
+                _=try insertGroup(scopeKey:scope.storageKey,group:group,scope:scope)
+            }
+        }
+        return .init(id:draft.id,revision:mutation.revision)
+    }
+
+    /// Internal phase-1 admission primitive. Multi-member groups remain
+    /// deliberately unreachable from the public SDK facade until the atomic
+    /// transport/reconciliation phase can guarantee whole-group delivery.
+    func enqueueGroup(scope:CacheScope,intents:[GroupSaveIntent]) throws -> GroupSaveReceipt {
+        guard (2...CloudKitCache.maximumBatch).contains(intents.count) else {throw CacheError.limitExceeded}
+        var receipt:GroupSaveReceipt?
+        try transaction {
+            let groups=try readGroups(scope:scope);var ids=Set<RecordID>(),members:[GroupMember]=[]
+            for intent in intents {
+                try intent.draft.validate(in:scope)
+                guard ids.insert(intent.draft.id).inserted else {throw CacheError.duplicateIdentifier}
+                try checkExpectation(scope:scope,id:intent.draft.id,expectation:intent.expectation,absent:intent.confirmedAbsent,groups:groups)
+                let base=try baseFor(scope:scope,draft:intent.draft,confirmedAbsent:intent.confirmedAbsent,groups:groups)
+                members.append(.init(mutation:.init(revision:UUID(),draft:intent.draft),base:base))
+            }
+            let group=DurableWriteGroup(id:UUID(),members:members,state:.queued,attempts:0)
+            // Conservative envelope bound; no group is split at admission.
+            guard try encodeGroup(group,scope:scope).count<=Self.maximumPayload else {throw CacheError.limitExceeded}
+            try validateBudget(scope:scope,groups:groups + [.init(sequence:0,group:group)])
+            _=try insertGroup(scopeKey:scope.storageKey,group:group,scope:scope)
+            receipt = .init(groupID:group.id,revisions:Dictionary(uniqueKeysWithValues:members.map{($0.mutation.draft.id,$0.mutation.revision)}))
+        }
+        guard let receipt else {throw CacheError.corruptedStore};return receipt
+    }
+
+    private func exactSingleton(_ groups:[StoredGroup],id:RecordID,revision:UUID) throws -> StoredGroup {
+        guard let stored=groups.first(where:{$0.group.members.count==1 && $0.group.members[0].mutation.draft.id==id && $0.group.members[0].mutation.revision==revision}), stored.group.ready else {throw CacheError.outboxChanged}
+        return stored
+    }
+
+    func markAttempt(scope:CacheScope,id:RecordID,revision:UUID) throws -> RecordSaveRequest {
+        var request:RecordSaveRequest?
+        try transaction {
+            let stored=try exactSingleton(readGroups(scope:scope),id:id,revision:revision)
+            var group=stored.group;guard group.attempts<CloudKitCache.maximumSendAttempts,case .confirmed(let base)=group.members[0].base else {throw CacheError.limitExceeded}
+            group.state = .reconciling;group.attempts += 1
+            try replaceGroup(scope:scope,stored:stored,group:group)
+            request = .init(revision:revision,draft:group.members[0].mutation.draft,base:base)
+        }
+        guard let request else {throw CacheError.corruptedStore};return request
+    }
+
+    func markConflict(scope:CacheScope,id:RecordID,revision:UUID,reason:WriteConflict) throws {
+        try transaction {
+            let stored=try exactSingleton(readGroups(scope:scope),id:id,revision:revision)
+            var group=stored.group;group.state = .conflict(reason);try replaceGroup(scope:scope,stored:stored,group:group)
+        }
+    }
+
+    func acknowledge(scope:CacheScope,id:RecordID,revision:UUID,snapshot:RecordSnapshot,now:Date) throws {
+        try transaction {
+            let groups=try readGroups(scope:scope),stored=try exactSingleton(groups,id:id,revision:revision)
+            try acknowledgeGroupInTransaction(scope:scope,groups:groups,stored:stored,snapshots:[snapshot],now:now)
+        }
+    }
+
+    // Local phase-1 group state transitions. The currently shipped network
+    // synchronizer cannot call these for multi-member dispatch. They are
+    // independently tested for durable atomicity and dependency handling.
+    func markGroupAttempt(scope:CacheScope,groupID:UUID) throws -> [RecordSaveRequest] {
+        var requests:[RecordSaveRequest]=[]
+        try transaction {
+            let groups=try readGroups(scope:scope)
+            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1 else {throw CacheError.outboxChanged}
+            var group=stored.group;guard group.attempts<CloudKitCache.maximumSendAttempts,
+                try encodeGroup(group,scope:scope).count<=Self.maximumPayload else {throw CacheError.limitExceeded}
+            for member in group.members {
+                guard case .confirmed(let base)=member.base else {throw CacheError.outboxChanged}
+                requests.append(.init(revision:member.mutation.revision,draft:member.mutation.draft,base:base))
+            }
+            group.state = .reconciling;group.attempts += 1
+            try replaceGroup(scope:scope,stored:stored,group:group)
+        }
+        return requests
+    }
+
+    func markGroupConflict(scope:CacheScope,groupID:UUID,reason:WriteConflict) throws {
+        try transaction {
+            let groups=try readGroups(scope:scope)
+            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1 else {throw CacheError.outboxChanged}
+            var group=stored.group;group.state = .conflict(reason);try replaceGroup(scope:scope,stored:stored,group:group)
+        }
+    }
+
+    // Whole-group local ACK primitive, not a transport acknowledgment proof.
+    // Caller must have independently verified every authoritative response.
+    func acknowledgeGroup(scope:CacheScope,groupID:UUID,snapshots:[RecordSnapshot],now:Date) throws {
+        try transaction {
+            let groups=try readGroups(scope:scope)
+            guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.state == .reconciling,stored.group.members.count>1 else {throw CacheError.outboxChanged}
+            try acknowledgeGroupInTransaction(scope:scope,groups:groups,stored:stored,snapshots:snapshots,now:now)
+        }
+    }
+
+    private func acknowledgeGroupInTransaction(scope:CacheScope,groups:[StoredGroup],stored:StoredGroup,snapshots:[RecordSnapshot],now:Date) throws {
+        guard snapshots.count==stored.group.members.count,now.timeIntervalSince1970.isFinite else {throw CacheError.invalidRecord}
+        var exact:[RecordID:RecordSnapshot]=[:]
+        for snapshot in snapshots {try snapshot.validate(in:scope);guard exact.updateValue(snapshot,forKey:snapshot.id)==nil else {throw CacheError.duplicateIdentifier}}
+        var acknowledged:[UUID:RecordSnapshot]=[:]
+        for member in stored.group.members {
+            guard let snapshot=exact[member.mutation.draft.id],member.mutation.draft.matches(snapshot),let tag=snapshot.changeTag else {throw CacheError.invalidRecord}
+            if stored.group.members.count>1,case .confirmed(.existing(let original))=member.base {
+                guard let oldTag=original.changeTag,!sameBytes(oldTag,tag) else {throw CacheError.invalidRecord}
+            }
+            acknowledged[member.mutation.revision]=snapshot
+        }
+        try applyRows(table:.records,scope:scope,saved:snapshots,deleted:[],verifiedAt:now)
+        try resetCheckpointAfterDirectChange(scope:scope)
+        var remaining=groups.filter{$0.sequence != stored.sequence}
+        for i in remaining.indices where remaining[i].sequence>stored.sequence {
+            let old=remaining[i];var replacement=old.group;var changed=false
+            for j in replacement.members.indices {
+                if case .after(let prior)=replacement.members[j].base,let snapshot=acknowledged[prior] {
+                    replacement.members[j].base = .confirmed(.existing(snapshot));changed=true
                 }
-                entry = .init(head: .init(mutation: mutation, base: base, state: .queued, attempts: 0))
             }
-            try writeOutbox(scope: scope, entry: entry)
+            if changed {remaining[i].group=replacement;try replaceGroup(scope:scope,stored:old,group:replacement)}
         }
-        return .init(id: draft.id, revision: mutation.revision)
+        try removeGroup(scope:scope,stored:stored)
+        try validateBudget(scope:scope,groups:remaining)
     }
 
-    /// Exact head revision is checked, not the latest tail revision; B can be
-    /// committed locally while A is being fetched/sent without erasing B.
-    private func exactHead(scope: CacheScope, id: RecordID, revision: UUID) throws -> OutboxEntry {
-        guard let entry = try pending(scope: scope, id: id), entry.head.mutation.revision == revision,
-              entry.stateCode != 2 else { throw CacheError.outboxChanged }
-        return entry
-    }
-
-    func markAttempt(scope: CacheScope, id: RecordID, revision: UUID) throws -> RecordSaveRequest {
-        var request: RecordSaveRequest?
+    func discardPending(scope:CacheScope,id:RecordID,expectedLatest:UUID) throws {
         try transaction {
-            var entry = try exactHead(scope: scope, id: id, revision: revision)
-            guard entry.head.attempts < CloudKitCache.maximumSendAttempts else { throw CacheError.limitExceeded }
-            entry.head.state = .reconciling
-            entry.head.attempts += 1
-            try writeOutbox(scope: scope, entry: entry)
-            request = .init(revision: revision, draft: entry.head.mutation.draft, base: entry.head.base)
-        }
-        guard let request else { throw CacheError.corruptedStore }
-        return request
-    }
-
-    func markConflict(scope: CacheScope, id: RecordID, revision: UUID, reason: WriteConflict) throws {
-        try transaction {
-            var entry = try exactHead(scope: scope, id: id, revision: revision)
-            entry.head.state = .conflict(reason)
-            try writeOutbox(scope: scope, entry: entry)
+            let groups=try readGroups(scope:scope)
+            guard latestMember(groups,id:id)?.1.mutation.revision==expectedLatest else {throw CacheError.outboxChanged}
+            let chain=groups.filter{$0.group.members.contains(where:{$0.mutation.draft.id==id})}
+            // Never discard only one member of a group. The public legacy
+            // discard operation remains valid for singleton-only chains.
+            guard chain.allSatisfy({$0.group.members.count==1 && $0.group.state != .reconciling}) else {throw CacheError.pendingWork}
+            for stored in chain {try removeGroup(scope:scope,stored:stored)}
+            try applyRows(table:.records,scope:scope,saved:[],deleted:[id],verifiedAt:.distantPast)
+            try resetCheckpointAfterDirectChange(scope:scope)
         }
     }
 
-    func acknowledge(scope: CacheScope, id: RecordID, revision: UUID, snapshot: RecordSnapshot, now: Date) throws {
-        try transaction {
-            let entry = try exactHead(scope: scope, id: id, revision: revision)
-            guard entry.head.mutation.draft.matches(snapshot), snapshot.changeTag != nil else { throw CacheError.invalidRecord }
-            try snapshot.validate(in: scope)
-            try applyRows(table: .records, scope: scope, saved: [snapshot], deleted: [], verifiedAt: now)
-            try resetCheckpointAfterDirectChange(scope: scope)
-            if let tail = entry.tail {
-                // Rebase only the precise successor after A is confirmed.
-                // The locally accepted draft and revision of B never change.
-                let promoted = OutboxEntry(head: .init(mutation: tail, base: .existing(snapshot), state: .queued, attempts: 0))
-                try writeOutbox(scope: scope, entry: promoted)
-            } else {
-                try removeOutbox(scope: scope, id: id)
-            }
-        }
+    func effectiveIDs(scope:CacheScope,type:String,after:String?,limit:Int) throws -> [RecordID] {
+        try withReadSnapshot { try effectiveIDsInTransaction(scope:scope,type:type,after:after,limit:limit) }
     }
 
-    func discardPending(scope: CacheScope, id: RecordID, expectedLatest: UUID) throws {
-        try transaction {
-            guard let entry = try pending(scope: scope, id: id), entry.latest.revision == expectedLatest else {
-                throw CacheError.outboxChanged
-            }
-            // A potentially in-flight/indeterminate submission cannot be
-            // discarded until reconciled. Caller must explicitly accept loss
-            // of a never-sent or conflicted local projection.
-            guard entry.head.state != .reconciling else { throw CacheError.pendingWork }
-            try removeOutbox(scope: scope, id: id)
-            // Don't expose an older replica as authoritative after discard.
-            try applyRows(table: .records, scope: scope, saved: [], deleted: [id], verifiedAt: .distantPast)
-            try resetCheckpointAfterDirectChange(scope: scope)
-        }
-    }
-
-    func effectiveIDs(scope: CacheScope, type: String, after: String?, limit: Int) throws -> [RecordID] {
-        let s = try statement("""
+    private func effectiveIDsInTransaction(scope:CacheScope,type:String,after:String?,limit:Int) throws -> [RecordID] {
+        // Validate the participant index before using it for a visible page.
+        _=try readGroupsInTransaction(scope:scope)
+        let stmt=try statement("""
             SELECT r.record_name FROM records r WHERE r.scope=? AND r.record_type=? AND r.record_name>?
-              AND NOT EXISTS(SELECT 1 FROM pending_writes p WHERE p.scope=r.scope AND p.record_name=r.record_name)
+              AND NOT EXISTS(SELECT 1 FROM pending_members p WHERE p.scope=r.scope AND p.record_name=r.record_name)
             UNION
-            SELECT record_name FROM pending_writes WHERE scope=? AND record_type=? AND record_name>?
+            SELECT p.record_name FROM pending_members p WHERE p.scope=? AND p.record_type=? AND p.record_name>?
+              AND NOT EXISTS(SELECT 1 FROM pending_members newer WHERE newer.scope=p.scope AND newer.record_name=p.record_name AND newer.sequence>p.sequence)
             ORDER BY record_name LIMIT ?
             """)
-        defer { sqlite3_finalize(s) }
-        for first in [Int32(1), Int32(4)] {
-            try bind(scope.storageKey, to: first, s); try bind(type, to: first + 1, s)
-            try bind(after ?? "", to: first + 2, s)
-        }
-        try require(sqlite3_bind_int(s, 7, Int32(limit)))
-        var ids: [RecordID] = []
-        while true {
-            let result = sqlite3_step(s)
-            if result == SQLITE_DONE { return ids }
-            try require(result, SQLITE_ROW)
-            guard let name = text(s, 0), validIdentifier(name) else { throw CacheError.corruptedStore }
-            ids.append(.init(recordName: name, zoneName: scope.zoneName, zoneOwnerName: scope.zoneOwnerName))
-        }
+        defer{sqlite3_finalize(stmt)}
+        for first in [Int32(1),Int32(4)] {try bind(scope.storageKey,to:first,stmt);try bind(type,to:first+1,stmt);try bind(after ?? "",to:first+2,stmt)}
+        try require(sqlite3_bind_int(stmt,7,Int32(limit)));var ids:[RecordID]=[]
+        while true {let rc=sqlite3_step(stmt);if rc==SQLITE_DONE{return ids};try require(rc,SQLITE_ROW)
+            guard let name=text(stmt,0),validIdentifier(name) else {throw CacheError.corruptedStore}
+            ids.append(.init(recordName:name,zoneName:scope.zoneName,zoneOwnerName:scope.zoneOwnerName))}
     }
 
     func invalidate(scope: CacheScope, requireEmptyOutbox: Bool = false) throws {

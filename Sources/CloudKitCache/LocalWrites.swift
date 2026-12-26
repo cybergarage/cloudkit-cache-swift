@@ -187,3 +187,60 @@ struct OnlineSaveIntent: Sendable {
     let draft: RecordDraft
     let expectation: LocalSaveExpectation
 }
+
+// Local-only durable atomic group format (SQLite v4). No CloudKit schema or
+// record metadata is added. Every member is a complete immutable absolute
+// draft. A dependent base is resolved only by the predecessor's exact ACK.
+enum GroupSaveBase: Codable, Equatable {
+    case confirmed(SaveBase)
+    case after(UUID)
+}
+
+struct GroupMember: Codable, Equatable {
+    let mutation: PendingMutation
+    var base: GroupSaveBase
+}
+
+struct DurableWriteGroup: Codable, Equatable {
+    let id: UUID
+    var members: [GroupMember]
+    var state: PendingState
+    var attempts: Int
+
+    var stateCode: Int32 {
+        switch state { case .queued: return 0; case .reconciling: return 1; case .conflict: return 2 }
+    }
+    var ready: Bool {
+        stateCode != 2 && members.allSatisfy { if case .confirmed = $0.base { return true }; return false }
+    }
+    func validate(in scope: CacheScope) throws {
+        guard !members.isEmpty, members.count <= CloudKitCache.maximumBatch,
+              (0...CloudKitCache.maximumSendAttempts).contains(attempts),
+              state != .queued || attempts == 0 else { throw CacheError.corruptedStore }
+        var ids = Set<RecordID>(), revisions = Set<UUID>()
+        for member in members {
+            let draft = member.mutation.draft
+            try draft.validate(in: scope)
+            guard ids.insert(draft.id).inserted, revisions.insert(member.mutation.revision).inserted else { throw CacheError.corruptedStore }
+            switch member.base {
+            case .confirmed(.existing(let snapshot)):
+                try snapshot.validate(in: scope)
+                guard snapshot.id == draft.id, sameBytes(snapshot.recordType,draft.recordType), snapshot.changeTag != nil else { throw CacheError.corruptedStore }
+            case .confirmed(.confirmedAbsent): break
+            case .after(let previous):
+                guard state == .queued, attempts == 0, previous != member.mutation.revision else { throw CacheError.corruptedStore }
+            }
+        }
+    }
+}
+
+struct GroupSaveIntent {
+    let draft: RecordDraft
+    let expectation: LocalSaveExpectation
+    let confirmedAbsent: Bool
+}
+
+struct GroupSaveReceipt: Equatable {
+    let groupID: UUID
+    let revisions: [RecordID: UUID]
+}
