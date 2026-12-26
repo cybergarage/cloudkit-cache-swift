@@ -69,6 +69,7 @@ public actor CloudKitCacheDatabase {
         }
     }
     private var witnesses: [ObjectIdentifier: Witness] = [:]
+    private let queryCursors = QueryCursorRegistry<CKQueryOperation.Cursor>()
 
     public init(cache: CloudKitCache, session: CacheSession, mode: CloudKitCacheDatabaseMode) {
         self.cache = cache; self.session = session; self.mode = mode
@@ -126,6 +127,7 @@ public actor CloudKitCacheDatabase {
     public func deactivate() async {
         closed = true
         witnesses.removeAll()
+        queryCursors.removeAll()
         await cache.deactivate()
     }
 
@@ -232,10 +234,16 @@ public actor CloudKitCacheDatabase {
     }
 
     public func records(for ids: [CKRecord.ID], desiredKeys: [CKRecord.FieldKey]? = nil) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
-        // A projection (including [] metadata-only) cannot be asserted to be
-        // a complete absolute value. Reject before doing any read.
-        guard desiredKeys == nil else { throw CacheError.notImplemented }
         try checkOpen()
+        // Projection, including [] metadata-only, is an explicitly native
+        // online read in either policy. It never creates a complete snapshot.
+        if let desiredKeys {
+            let response = try await cache.projectedRecords(for: ids.map(RecordID.init),
+                               desiredKeys: desiredKeys, session: session)
+            try await checkLease()
+            rememberReadOnly(response.values)
+            return response
+        }
         guard ids.count <= CloudKitCache.maximumBatch else { throw CacheError.limitExceeded }
         var distinct = Set<RecordID>()
         for id in ids {
@@ -373,9 +381,14 @@ public actor CloudKitCacheDatabase {
         try checkOpen(); try await cache.notifySynchronizationOpportunity(session: session)
     }
 
-    // MARK: Remaining SDK-shaped subset, explicitly not implemented.
-    // No implicit native passthrough, schema/zone/subscription changes or
-    // invented cursor/remote query result. These always fail before effects.
+    // MARK: SDK-shaped native online reads and explicit unsupported subset.
+    // Queries never change the confirmed replica, absence proofs, outbox or
+    // persisted zone token. A cursor is the genuine native returned object.
+    private func rememberReadOnly<S: Sequence>(_ results: S) where S.Element == Result<CKRecord, Error> {
+        for result in results {
+            if case .success(let record) = result { remember(record, expectation: nil) }
+        }
+    }
 
     public func deleteRecord(withID recordID: CKRecord.ID) async throws -> CKRecord.ID {
         let result = try await modifyRecords(saving: [], deleting: [recordID],
@@ -389,14 +402,45 @@ public actor CloudKitCacheDatabase {
                         desiredKeys: [CKRecord.FieldKey]? = nil,
                         resultsLimit: Int = CKQueryOperation.maximumResults) async throws ->
         (matchResults: [(CKRecord.ID, Result<CKRecord, Error>)], queryCursor: CKQueryOperation.Cursor?) {
-        throw CacheError.notImplemented
+        try checkOpen()
+        // The nil SDK default searches all zones; a scoped cache may never
+        // broaden the user's explicit zone. Preserve caller query semantics.
+        guard let zoneID else { throw CacheError.notImplemented }
+        guard sameBytes(zoneID.zoneName, session.scope.zoneName),
+              sameBytes(zoneID.ownerName, session.scope.zoneOwnerName) else { throw CacheError.invalidScope }
+        try validateProjection(desiredKeys)
+        let limit = try boundedQueryLimit(resultsLimit)
+        // CKQuery's type/predicate are immutable; sortDescriptors is mutable.
+        // Capture the query parameters before suspending the actor.
+        let captured = CKQuery(recordType: query.recordType, predicate: query.predicate)
+        captured.sortDescriptors = query.sortDescriptors
+        let response = try await cache.queryRecords(matching: captured, desiredKeys: desiredKeys,
+                                                    resultsLimit: limit, session: session)
+        try await checkLease()
+        rememberReadOnly(response.matchResults.map { $0.1 })
+        if let cursor = response.queryCursor {
+            queryCursors.remember(cursor, binding: .init(scope: session.scope, lease: session.generation,
+                                                          recordType: captured.recordType, desiredKeys: desiredKeys))
+        }
+        return response
     }
 
     public func records(continuingMatchFrom queryCursor: CKQueryOperation.Cursor,
                         desiredKeys: [CKRecord.FieldKey]? = nil,
                         resultsLimit: Int = CKQueryOperation.maximumResults) async throws ->
         (matchResults: [(CKRecord.ID, Result<CKRecord, Error>)], queryCursor: CKQueryOperation.Cursor?) {
-        throw CacheError.notImplemented
+        try checkOpen()
+        try validateProjection(desiredKeys)
+        let limit = try boundedQueryLimit(resultsLimit)
+        let binding = try queryCursors.require(queryCursor, scope: session.scope,
+                                               lease: session.generation, desiredKeys: desiredKeys)
+        let response = try await cache.queryRecords(continuingFrom: queryCursor,
+                        recordType: binding.recordType, desiredKeys: desiredKeys,
+                        resultsLimit: limit, session: session)
+        try await checkLease()
+        rememberReadOnly(response.matchResults.map { $0.1 })
+        if let next = response.queryCursor { queryCursors.remember(next, binding: binding) }
+        return response
     }
 
     public func recordZoneChanges(inZoneWith zoneID: CKRecordZone.ID, since changeToken: CKServerChangeToken?,
@@ -406,7 +450,14 @@ public actor CloudKitCacheDatabase {
         throw CacheError.notImplemented
     }
 
-    public func recordZone(for zoneID: CKRecordZone.ID) async throws -> CKRecordZone { throw CacheError.notImplemented }
+    public func recordZone(for zoneID: CKRecordZone.ID) async throws -> CKRecordZone {
+        try checkOpen()
+        guard sameBytes(zoneID.zoneName, session.scope.zoneName),
+              sameBytes(zoneID.ownerName, session.scope.zoneOwnerName) else { throw CacheError.invalidScope }
+        let zone = try await cache.recordZone(session: session)
+        try await checkLease()
+        return zone
+    }
     public func save(_ zone: CKRecordZone) async throws -> CKRecordZone { throw CacheError.notImplemented }
     public func deleteRecordZone(withID zoneID: CKRecordZone.ID) async throws -> CKRecordZone.ID { throw CacheError.notImplemented }
     public func subscription(for subscriptionID: CKSubscription.ID) async throws -> CKSubscription { throw CacheError.notImplemented }

@@ -320,6 +320,85 @@ public actor CloudKitCache {
         }
     }
 
+    // SDK-shaped queries are native online reads, never replica writes.
+    // Serialize their request/response scope checks with refresh and sync;
+    // neither query errors nor incomplete result sets change cache state.
+    private func onlineQueryRead<T: Sendable>(session: CacheSession,
+             _ operation: (any CloudQueryBackend) async throws -> T) async throws -> T {
+        try verify(session)
+        guard let query = backend as? any CloudQueryBackend else { throw CacheError.notImplemented }
+        guard refreshing == nil, syncWorker == nil, automaticTask == nil else { throw CacheError.refreshInProgress }
+        let attempt = UUID()
+        refreshing = attempt
+        defer {
+            if refreshing == attempt {
+                refreshing = nil
+                // A user-authorized queued save/opportunity while the query
+                // held the read fence may have deferred its already opted-in
+                // sync trigger. Resume that trigger once, not a query-driven
+                // upload or polling loop.
+                if automaticNeedsKick, automaticTask == nil { scheduleAutomatic(session: session) }
+            }
+        }
+        try await verifyRemotely(session)
+        let result: T
+        do { result = try await operation(query) }
+        catch { try await verifyRemotely(session); throw error }
+        try await verifyRemotely(session)
+        try Task.checkCancellation()
+        return result
+    }
+
+    func queryRecords(matching query: CKQuery, desiredKeys: [CKRecord.FieldKey]?, resultsLimit: Int,
+                      session: CacheSession) async throws -> NativeQueryResult {
+        guard validIdentifier(query.recordType) else { throw CacheError.invalidIdentifier }
+        try validateProjection(desiredKeys)
+        let limit = try boundedQueryLimit(resultsLimit)
+        let result = try await onlineQueryRead(session: session) { backend in
+            try await backend.queryRecords(matching: query, desiredKeys: desiredKeys, resultsLimit: limit, scope: session.scope)
+        }
+        try validateQueryPage(result, recordType: query.recordType, limit: limit, scope: session.scope)
+        return result
+    }
+
+    func queryRecords(continuingFrom cursor: CKQueryOperation.Cursor, recordType: String,
+                      desiredKeys: [CKRecord.FieldKey]?, resultsLimit: Int, session: CacheSession) async throws -> NativeQueryResult {
+        try validateProjection(desiredKeys)
+        let limit = try boundedQueryLimit(resultsLimit)
+        let result = try await onlineQueryRead(session: session) { backend in
+            try await backend.queryRecords(continuingFrom: cursor, desiredKeys: desiredKeys, resultsLimit: limit, scope: session.scope)
+        }
+        try validateQueryPage(result, recordType: recordType, limit: limit, scope: session.scope)
+        return result
+    }
+
+    func projectedRecords(for ids: [RecordID], desiredKeys: [CKRecord.FieldKey],
+                          session: CacheSession) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
+        try validateProjection(desiredKeys)
+        guard ids.count <= Self.maximumBatch else { throw CacheError.limitExceeded }
+        var distinct = Set<RecordID>()
+        for id in ids {
+            try id.validate(in: session.scope)
+            guard distinct.insert(id).inserted else { throw CacheError.duplicateIdentifier }
+        }
+        let result = try await onlineQueryRead(session: session) { backend in
+            try await backend.projectedRecords(for: ids, desiredKeys: desiredKeys, scope: session.scope)
+        }
+        try validateProjectedResults(result, ids: ids, scope: session.scope)
+        return result
+    }
+
+    func recordZone(session: CacheSession) async throws -> CKRecordZone {
+        let zone = try await onlineQueryRead(session: session) { backend in
+            try await backend.fetchRecordZone(scope: session.scope)
+        }
+        guard sameBytes(zone.zoneID.zoneName, session.scope.zoneName),
+              sameBytes(zone.zoneID.ownerName, session.scope.zoneOwnerName) else {
+            throw CacheError.invalidScope
+        }
+        return zone
+    }
+
     /// Erase only this verified local cache namespace, revoke its lease and
     /// invalidate pending reads. Neither CloudKit nor app-owned records change.
     public func invalidate(session: CacheSession) throws {
