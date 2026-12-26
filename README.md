@@ -99,6 +99,10 @@ Unsent absolute revisions may coalesce; an attempted A never gets overwritten by
 
 The outbox is user data; replica invalidation, full reconciliation, token expiry and account switch never erase it. Never delete the SQLite file as a disposable cache once write mode is used. No offline queue transfer or auto-reupload when another account signs in. See [write design](docs/local-first-writes.md) for CAS, state-machine, limits and upcoming SDK-shaped facade.
 
+## Familiar CloudKit SDK methods
+
+CloudKitCacheDatabase exposes a source-compatible async subset of CKDatabase using CKRecord, CKRecord.ID and native argument/result types. Configure an explicit localFirst or remoteConfirmed mode at construction. The former returns locally accepted unversioned copies with observable pending state; the latter returns genuine remote-confirmed metadata only. Unsupported options and methods throw CacheError.notImplemented before side effects; no fake query cursor, group splitting, hard delete or implicit native bypass. See the [SDK compatibility matrix and sample](docs/sdk-compatibility.md).
+
 ## Storage and security
 
 Use a dedicated sandbox-protected, owner-only directory (0700) with a unique cache filename. The file is created with 0600 permissions, SQLite no-follow open, application ID and format version checks (v1/v2 files migrate locally and atomically to v3; the old library fails closed on v3); symlink/nonregular/hardlinked files, insecure permissions and unexpected WAL files are rejected. SQLite transactions use a rollback journal and full synchronization. Corruption fails closed; this package never automatically deletes/repairs an unrelated file. In strictly read-only installations with no queued user work, explicitly discard/rebuild a known disposable replica only under the application's own policy after closing all handles. Once write mode has been used, the file may contain durable user edits: do not treat it as a disposable cache, delete it or exclude it as disposable data. The replica itself is not the authoritative server store.

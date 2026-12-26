@@ -10,6 +10,7 @@ public enum CacheError: Error, Equatable, Sendable {
     case limitExceeded, refreshInProgress, insecureFile, incompatibleStore, corruptedStore
     case deltaUnsupported, invalidToken, tokenFormatMismatch, checkpointChanged, stalledPage
     case writesDisabled, unsupportedWrite, unverifiedWriteBase, outboxChanged, pendingWork, writeConflict
+    case notImplemented, cacheMiss, staleLocalRevision, unverifiableSystemFields, unconfirmedRemoteWrite
     case databaseFailure(Int32)
 }
 

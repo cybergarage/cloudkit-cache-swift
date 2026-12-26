@@ -94,6 +94,14 @@ public enum LocalRecord: Equatable, Sendable {
     case pending(PendingRecord)
 }
 
+/// Optimistic local comparison for a mutable SDK record exposed to callers.
+/// This is a client revision witness, never a fabricated server change tag.
+public enum LocalSaveExpectation: Equatable, Sendable {
+    case confirmed(changeTag: String)
+    case pending(revision: UUID)
+    case absent
+}
+
 public struct SaveReceipt: Equatable, Sendable {
     public let id: RecordID
     public let revision: UUID

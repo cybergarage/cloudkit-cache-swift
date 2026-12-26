@@ -516,11 +516,25 @@ final class SQLiteStore {
         try require(sqlite3_step(s), SQLITE_DONE)
     }
 
-    func enqueue(scope: CacheScope, draft: RecordDraft, confirmedAbsent: Bool) throws -> SaveReceipt {
+    func checkExpectation(scope: CacheScope, id: RecordID, expectation: LocalSaveExpectation, absent: Bool) throws {
+        let entry = try pending(scope: scope, id: id)
+        switch expectation {
+        case .pending(let revision):
+            guard entry?.latest.revision == revision else { throw CacheError.staleLocalRevision }
+        case .confirmed(let tag):
+            guard entry == nil, let current = try record(scope: scope, id: id)?.snapshot.changeTag,
+                  sameBytes(current, tag) else { throw CacheError.staleLocalRevision }
+        case .absent:
+            guard entry == nil, try record(scope: scope, id: id) == nil, absent else { throw CacheError.unverifiedWriteBase }
+        }
+    }
+
+    func enqueue(scope: CacheScope, draft: RecordDraft, confirmedAbsent: Bool, expectation: LocalSaveExpectation?) throws -> SaveReceipt {
         let mutation = PendingMutation(revision: UUID(), draft: draft)
         // Bound the user value itself separately from the envelope/base.
         guard try encoder.encode(draft).count <= Self.maximumPayload else { throw CacheError.limitExceeded }
         try transaction {
+            if let expectation { try checkExpectation(scope: scope, id: draft.id, expectation: expectation, absent: confirmedAbsent) }
             let entry: OutboxEntry
             if var existing = try pending(scope: scope, id: draft.id) {
                 guard sameBytes(existing.latest.draft.recordType, draft.recordType) else { throw CacheError.invalidRecord }
