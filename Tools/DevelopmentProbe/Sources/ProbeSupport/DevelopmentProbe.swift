@@ -63,7 +63,10 @@ private struct ProbeContext: Sendable {
         try checkID(id)
         try require(record.recordID == id && record.recordType == configuration.recordType &&
                     count(record) == value && record[configuration.textField] as? String == id.recordName &&
-                    record.recordChangeTag != nil)
+                    record.recordChangeTag != nil && Set(record.allKeys()) == configuration.fixtureFieldNames)
+        if let field = configuration.sortDateField {
+            try require(record[field] as? Date == configuration.fixtureDate(recordName:id.recordName))
+        }
     }
     func read(_ id: CKRecord.ID) async throws -> CKRecord {
         try checkID(id)
@@ -81,9 +84,11 @@ private struct ProbeContext: Sendable {
     func nativeModify(saving: [CKRecord], deleting: [CKRecord.ID]) async throws -> NativeRecordModificationResult {
         for record in saving {
             try checkID(record.recordID)
-            try require(record.recordType == configuration.recordType && record.allKeys().allSatisfy {
-                $0 == configuration.numberField || $0 == configuration.textField
-            })
+            try require(record.recordType == configuration.recordType &&
+                        Set(record.allKeys()) == configuration.fixtureFieldNames)
+            if let field = configuration.sortDateField {
+                try require(record[field] as? Date == configuration.fixtureDate(recordName:record.recordID.recordName))
+            }
         }
         for id in deleting { try checkID(id) }
         try require(saving.count + deleting.count <= 5)
@@ -206,11 +211,8 @@ public struct DevelopmentProbe: Sendable {
             print("PASS \(stage)")
 
             stage = "seed"
-            let records = ["a","b","c","d","e"].enumerated().map { index,label in
-                let record = CKRecord(recordType:configuration.recordType,recordID:context.id(label))
-                context.set(Int64(index+1),on:record)
-                record[configuration.textField] = record.recordID.recordName as NSString
-                return record
+            let records = try ["a","b","c","d","e"].map {
+                try configuration.seedRecord(label:$0,zone:context.zone)
             }
             let seeded = try await context.nativeModify(saving:records,deleting:[])
             for (index, record) in records.enumerated() {
@@ -324,12 +326,13 @@ public struct DevelopmentProbe: Sendable {
     }
     private func queryAndProjection(_ c:ProbeContext,file:URL) async throws {
         let db = try await c.makeDatabase(file:file,readPolicy:.cacheOnly,writePolicy:.writeBack)
-        let query = CKQuery(recordType:configuration.recordType,
-                            predicate:NSPredicate(format:"%K >= %@",configuration.numberField,NSNumber(value:0)))
-        query.sortDescriptors = [NSSortDescriptor(key:configuration.numberField,ascending:true)]
+        let query = try configuration.queryForFixture()
+        let expectedValues: [String:Int64] = ["synthetic-a":11,"synthetic-b":22,"synthetic-c":3,
+                                              "synthetic-d":4,"synthetic-e":5]
         let expected = Set(["a","b","c","d","e"].map { c.id($0) })
         var page = try await db.records(matching:query,inZoneWith:c.zone,desiredKeys:nil,resultsLimit:2)
         var seen = Set<CKRecord.ID>()
+        var ordered: [String] = []
         var pages = 0, sawCursor = false
         while true {
             pages += 1
@@ -337,8 +340,9 @@ public struct DevelopmentProbe: Sendable {
             for (id,result) in page.matchResults {
                 try require(expected.contains(id) && seen.insert(id).inserted)
                 let record = try result.get()
-                try require(record.recordID == id && c.count(record) != nil &&
-                            record[configuration.textField] as? String == id.recordName && record.recordChangeTag != nil)
+                guard let expectedValue = expectedValues[id.recordName] else { throw ProbeFailure.unexpectedResult }
+                try c.verifyRecord(record,id:id,value:expectedValue)
+                ordered.append(id.recordName)
                 do { _ = try await db.save(record); throw ProbeFailure.unexpectedResult }
                 catch let error as CacheError where error == .unverifiedWriteBase {}
             }
@@ -347,6 +351,7 @@ public struct DevelopmentProbe: Sendable {
             page = try await db.records(continuingMatchFrom:cursor,desiredKeys:nil,resultsLimit:2)
         }
         try require(sawCursor && seen == expected)
+        if let expectedOrder = configuration.expectedQueryOrder { try require(ordered == expectedOrder) }
         let id = c.id("a")
         let metadata = try await db.records(for:[id],desiredKeys:[])
         guard let systemOnly = try metadata[id]?.get() else { throw ProbeFailure.unexpectedResult }
@@ -354,6 +359,7 @@ public struct DevelopmentProbe: Sendable {
         let selected = try await db.records(for:[id],desiredKeys:[configuration.numberField])
         guard let projected = try selected[id]?.get() else { throw ProbeFailure.unexpectedResult }
         try require(c.count(projected) == 11 && projected[configuration.textField] == nil)
+        if let field = configuration.sortDateField { try require(projected[field] == nil) }
         do { _ = try await db.save(projected); throw ProbeFailure.unexpectedResult }
         catch let error as CacheError where error == .unverifiedWriteBase {}
         do { _ = try await db.record(for:id); throw ProbeFailure.unexpectedResult }
@@ -426,6 +432,9 @@ public struct DevelopmentProbe: Sendable {
         try require(result.outcome == .complete && flags.first == true)
         guard case .hit(let row) = try await cache.cachedRecord(id:RecordID(c.id("e")),session:session) else { throw ProbeFailure.unexpectedResult }
         try require(row.snapshot.fields[configuration.numberField] == .integer(55))
+        if let field = configuration.sortDateField, let expected = configuration.fixtureDate(recordName:c.id("e").recordName) {
+            try require(row.snapshot.fields[field] == .date(expected))
+        }
         try require(try await cache.cachedRecord(id:RecordID(c.id("c")),session:session) == .miss)
         await cache.deactivate()
     }

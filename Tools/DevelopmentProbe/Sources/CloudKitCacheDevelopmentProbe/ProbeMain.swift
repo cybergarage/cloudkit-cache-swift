@@ -15,6 +15,7 @@ struct Main {
                 // Pure validation: no signature inspection or CloudKit object.
                 print("PLAN ONLY; no network or record operations")
                 print("target private Development zone: \(configuration.zoneName)")
+                print("query mode: \(configuration.queryMode?.rawValue ?? "not selected"); optional Date sort: \(configuration.sortDateField != nil)")
                 print("Stages: signature/account, fresh empty zone, seed 5 synthetic rows, writeBack restart, writeThrough, online query/projection, atomic group/delete, competing CAS, delta/restart, inventory, optional cleanup")
             case .accountDigest:
                 print("Development account SHA256: \(try await accountDigest(configuration:configuration))")
