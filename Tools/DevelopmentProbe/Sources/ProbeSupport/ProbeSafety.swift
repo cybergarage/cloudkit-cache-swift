@@ -10,6 +10,7 @@ public enum ProbeFailure: String, Error, Sendable {
     case accountUnavailable, zoneAlreadyExists, zoneNotProvenEmpty, unexpectedResult
     case schemaNotConfirmed, wrongAtomicOutcome, cleanupNotConfirmed, unexpectedZoneInventory
     case atomicUnexpectedSuccess, atomicMixedResult, atomicMalformedResult, atomicOtherRejection
+    case groupedUnexpectedDispatch, intentionalLostAcknowledgement
 }
 
 
@@ -53,6 +54,19 @@ struct AtomicCASRejection {
     private static func code(_ error: Error) -> CKError.Code? { (error as? CKError)?.code }
 }
 
+public enum ProbeTrialMode: String, Decodable, Sendable {
+    case baseline
+    /// Explicit opt-in to a different bounded sequence on the same five rows.
+    case groupedWriteBack
+
+    public var stageSummary: String {
+        switch self {
+        case .baseline: return "signature/account, fresh empty zone, seed 5 synthetic rows, writeBack restart, writeThrough, online query/projection, atomic group/delete, competing CAS, delta/restart, inventory, optional cleanup"
+        case .groupedWriteBack: return "signature/account, fresh empty zone, seed 5 synthetic rows, native full batch/editable copy, overlapping local groups queue/reopen, one-group ACK then successor, real stale atomic CAS/local discard, real commit-then-drop-ACK/reopen/ambiguity/leaf discard, inventory, optional cleanup"
+        }
+    }
+}
+
 public enum ProbeQueryMode: String, Decodable, Sendable {
     /// Existing integer field must be queryable AND sortable.
     case integerRangeSorted
@@ -72,6 +86,10 @@ public struct ProbeConfiguration: Decodable, Sendable {
     public let textField: String
     public let queryMode: ProbeQueryMode?
     public let sortDateField: String?
+    // Old, explicitly approved baseline configs retain their original scope;
+    // grouped writes require the explicit new mode and a separately approved zone.
+    public let trialMode: ProbeTrialMode?
+    public var effectiveTrialMode: ProbeTrialMode { trialMode ?? .baseline }
     /// CloudKit SDK cannot prove a Development schema/index already exists.
     /// This assertion must come from a reviewed existing schema, not a guess.
     public let existingDevelopmentSchemaConfirmed: Bool

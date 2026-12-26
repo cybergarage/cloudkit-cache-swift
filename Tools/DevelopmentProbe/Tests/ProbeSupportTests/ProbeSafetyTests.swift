@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import CloudKit
+import CloudKitCache
 import Foundation
 import XCTest
 @testable import ProbeSupport
@@ -11,7 +12,7 @@ final class ProbeSafetyTests: XCTestCase {
                         account:String? = String(repeating:"a",count:64),
                         recordType:String = "Example", numberField:String = "number",
                         textField:String = "text", schemaConfirmed:Bool = true, approvedZone:String? = nil,
-                        queryMode:String? = "integerRangeSorted", sortDateField:String? = nil) throws -> Data {
+                        queryMode:String? = "integerRangeSorted", sortDateField:String? = nil, trialMode:String? = nil) throws -> Data {
         var value: [String:Any] = [
             "containerIdentifier":container,"zoneName":zone,"recordType":recordType,
             "numberField":numberField,"textField":textField,
@@ -21,6 +22,7 @@ final class ProbeSafetyTests: XCTestCase {
         value["accountSHA256"] = account ?? NSNull()
         value["queryMode"] = queryMode ?? NSNull()
         value["sortDateField"] = sortDateField ?? NSNull()
+        value["trialMode"] = trialMode ?? NSNull()
         return try JSONSerialization.data(withJSONObject:value)
     }
     private func parse(_ data:Data) throws -> ProbeConfiguration {
@@ -188,6 +190,48 @@ final class ProbeSafetyTests: XCTestCase {
         XCTAssertThrowsError(try AtomicCASRejection.validate(thrown:partial([e:stale]),stale:a,other:e))
         XCTAssertThrowsError(try AtomicCASRejection.validate(thrown:partial([a:stale,e:CKError(.networkFailure)]),stale:a,other:e))
         XCTAssertThrowsError(try AtomicCASRejection.validate(thrown:partial([a:stale,"foreign":aborted]),stale:a,other:e))
+    }
+
+    func testExplicitNewTrialModeAndBaselineCompatibility() throws {
+        let baseline=try parse(config());XCTAssertEqual(baseline.effectiveTrialMode,.baseline)
+        XCTAssertNoThrow(try parse(config(trialMode:"baseline")).validate(requireExecution:true))
+        let grouped=try parse(config(queryMode:"textNonempty",sortDateField:"date",trialMode:"groupedWriteBack"))
+        XCTAssertEqual(grouped.effectiveTrialMode,.groupedWriteBack)
+        XCTAssertNoThrow(try grouped.validate(requireExecution:true))
+        XCTAssertTrue(grouped.effectiveTrialMode.stageSummary.contains("drop-ACK"))
+        XCTAssertFalse(baseline.effectiveTrialMode.stageSummary.contains("drop-ACK"))
+        XCTAssertThrowsError(try parse(config(trialMode:"automatic")))
+        XCTAssertThrowsError(try parse(config(approvedZone:"CloudKitCacheProbe-BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",trialMode:"groupedWriteBack")).validate(requireExecution:true))
+    }
+
+    func testGroupedDispatchGuardRejectsWrongScopeIDTypeFieldsAndBase() throws {
+        let cfg=try parse(config(queryMode:"textNonempty",sortDateField:"date",trialMode:"groupedWriteBack"))
+        let zone=CKRecordZone.ID(zoneName:cfg.zoneName,ownerName:CKCurrentUserDefaultName)
+        func request(_ label:String,before:Int64,after:Int64,type:String?=nil,foreign:Bool=false,omitDate:Bool=false,absent:Bool=false)->GroupedProbeFixture.RequestValue {
+            let id=RecordID(recordName:"synthetic-"+label,zoneName:foreign ? "OtherZone":zone.zoneName,zoneOwnerName:zone.ownerName)
+            var initial:[String:RecordValue]=[cfg.numberField:.integer(before),cfg.textField:.string(id.recordName)]
+            if !omitDate,let date=cfg.fixtureDate(recordName:id.recordName){initial["date"] = .date(date)}
+            var desired=initial;desired[cfg.numberField] = .integer(after)
+            let base=RecordSnapshot(id:id,recordType:type ?? cfg.recordType,changeTag:"synthetic-original-tag",systemFields:Data([1]),fields:initial)
+            return .init(draft:.init(id:id,recordType:type ?? cfg.recordType,fields:desired),base:absent ? .confirmedAbsent:.existing(base))
+        }
+        let a=request("a",before:1,after:1),e=request("e",before:5,after:55)
+        func validate(_ rows:[GroupedProbeFixture.RequestValue],_ z:CKRecordZone.ID=zone,_ configuration:ProbeConfiguration=cfg)throws {
+            try GroupedProbeFixture.validateRequestValues(rows,config:configuration,zone:z,original:["a":1,"e":5],desired:["a":1,"e":55])
+        }
+        XCTAssertNoThrow(try validate([a,e]))
+        XCTAssertThrowsError(try validate([a]))
+        XCTAssertThrowsError(try validate([a,a]))
+        XCTAssertThrowsError(try validate([a,request("b",before:5,after:55)]))
+        XCTAssertThrowsError(try validate([a,request("e",before:5,after:55,foreign:true)]))
+        XCTAssertThrowsError(try validate([a,request("e",before:5,after:55,type:"OtherType")]))
+        XCTAssertThrowsError(try validate([a,request("e",before:5,after:55,omitDate:true)]))
+        XCTAssertThrowsError(try validate([a,request("e",before:5,after:55,absent:true)]))
+        XCTAssertThrowsError(try validate([request("a",before:1,after:2),e])) // fence must be unchanged
+        XCTAssertThrowsError(try validate([a,request("e",before:4,after:55)]))
+        XCTAssertThrowsError(try validate([a,e],.init(zoneName:zone.zoneName,ownerName:"other")))
+        XCTAssertThrowsError(try validate([a,e],zone,parse(config(queryMode:"textNonempty",sortDateField:"date"))))
+        XCTAssertEqual(GroupedProbeFixture.finalValues,["a":41,"b":12,"c":13,"d":44,"e":5])
     }
 
 }
