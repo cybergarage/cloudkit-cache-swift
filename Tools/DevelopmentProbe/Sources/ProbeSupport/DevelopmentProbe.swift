@@ -3,11 +3,11 @@ import CloudKit
 import CloudKitCache
 import Foundation
 
-private func require(_ condition: Bool, _ failure: ProbeFailure = .unexpectedResult) throws {
+func require(_ condition: Bool, _ failure: ProbeFailure = .unexpectedResult) throws {
     guard condition else { throw failure }
 }
 
-private struct ProbeContext: Sendable {
+struct ProbeContext: Sendable {
     let configuration: ProbeConfiguration
     let container: CKContainer
     let scope: CacheScope
@@ -111,6 +111,13 @@ private struct ProbeContext: Sendable {
                 return .development
             })
     }
+    func makeGroupedDatabase(file:URL, backend:(any CloudAtomicWriteBackend)? = nil) async throws -> CloudKitCacheDatabase {
+        let selected:any CloudAtomicWriteBackend=backend ?? writer
+        let cache=try CloudKitCache(fileURL:file,backend:selected,writeMode:.enabled,exclusiveOwner:true)
+        return try await CloudKitCacheDatabase.connect(cache:cache,expectedScope:scope,readPolicy:.cacheOnly,
+                                                      writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+    }
+
     func requireZoneMissing() async throws {
         try await verify()
         do { _ = try await database.recordZone(for:zone); throw ProbeFailure.zoneAlreadyExists }
@@ -221,42 +228,63 @@ public struct DevelopmentProbe: Sendable {
             }
             print("PASS \(stage)")
 
-            stage = "write-back-restart"
-            let wb = scratch.appendingPathComponent("write-back.sqlite")
-            try await queueWriteBack(context,file:wb)
-            try await resumeWriteBack(context,file:wb)
-            print("PASS \(stage)")
+            let finalValues: [String:Int64]
+            switch configuration.effectiveTrialMode {
+            case .baseline:
+                stage = "write-back-restart"
+                let wb = scratch.appendingPathComponent("write-back.sqlite")
+                try await queueWriteBack(context,file:wb)
+                try await resumeWriteBack(context,file:wb)
+                print("PASS \(stage)")
 
-            stage = "write-through"
-            let wt = scratch.appendingPathComponent("write-through.sqlite")
-            try await writeThrough(context,file:wt)
-            print("PASS \(stage)")
+                stage = "write-through"
+                let wt = scratch.appendingPathComponent("write-through.sqlite")
+                try await writeThrough(context,file:wt)
+                print("PASS \(stage)")
 
-            stage = "query-and-projection"
-            try await queryAndProjection(context,file:scratch.appendingPathComponent("query.sqlite"))
-            print("PASS \(stage)")
+                stage = "query-and-projection"
+                try await queryAndProjection(context,file:scratch.appendingPathComponent("query.sqlite"))
+                print("PASS \(stage)")
 
-            stage = "atomic-group-delete"
-            try await groupDelete(context,file:wt)
-            print("PASS \(stage)")
+                stage = "atomic-group-delete"
+                try await groupDelete(context,file:wt)
+                print("PASS \(stage)")
 
-            stage = "competing-cas"
-            try await competingCAS(context,file:scratch.appendingPathComponent("competing.sqlite"))
-            print("PASS \(stage)")
+                stage = "competing-cas"
+                try await competingCAS(context,file:scratch.appendingPathComponent("competing.sqlite"))
+                print("PASS \(stage)")
 
-            stage = "delta-restart"
-            let delta = scratch.appendingPathComponent("delta.sqlite")
-            try await seedDelta(context,file:delta)
-            try await mutateForDelta(context)
-            try await resumedDelta(context,file:delta)
-            print("PASS \(stage)")
+                stage = "delta-restart"
+                let delta = scratch.appendingPathComponent("delta.sqlite")
+                try await seedDelta(context,file:delta)
+                try await mutateForDelta(context)
+                try await resumedDelta(context,file:delta)
+                print("PASS \(stage)")
+                finalValues = ["a":41,"b":32,"e":55]
+            case .groupedWriteBack:
+                stage = "native-full-batch-editable-copy"
+                try await GroupedDevelopmentProbe.fullBatch(context,file:scratch.appendingPathComponent("full-batch.sqlite"))
+                print("PASS \(stage)")
+                stage = "group-queue-reopen"
+                let wb=scratch.appendingPathComponent("groups.sqlite")
+                let queued=try await GroupedDevelopmentProbe.queue(context,file:wb)
+                try await GroupedDevelopmentProbe.resume(context,file:wb,proof:queued)
+                print("PASS \(stage)")
+                stage = "group-competing-cas"
+                try await GroupedDevelopmentProbe.staleCAS(context,file:scratch.appendingPathComponent("group-stale.sqlite"))
+                print("PASS \(stage)")
+                stage = "group-lost-ack-reopen"
+                let lostFile=scratch.appendingPathComponent("group-lost.sqlite")
+                let lost=try await GroupedDevelopmentProbe.dropAck(context,file:lostFile)
+                try await GroupedDevelopmentProbe.resumeDropped(context,file:lostFile,proof:lost)
+                print("PASS \(stage)")
+                finalValues = GroupedProbeFixture.finalValues
+            }
 
             stage = "final-inventory"
-            let expected = Set([context.id("a"),context.id("b"),context.id("e")])
+            let expected=Set(finalValues.keys.map(context.id))
             try require(try await context.inventory() == expected,.unexpectedZoneInventory)
-            try context.verifyRecord(try await context.read(context.id("a")),id:context.id("a"),value:41)
-            try context.verifyRecord(try await context.read(context.id("b")),id:context.id("b"),value:32)
-            try context.verifyRecord(try await context.read(context.id("e")),id:context.id("e"),value:55)
+            for (label,value) in finalValues {try context.verifyRecord(try await context.read(context.id(label)),id:context.id(label),value:value)}
             print("PASS \(stage)")
 
             if configuration.cleanupOnSuccess {
@@ -266,6 +294,7 @@ public struct DevelopmentProbe: Sendable {
                 // atomic compare-and-delete zone API: the exact fresh UUID
                 // zone must be reserved for this probe alone.
                 try require(try await context.inventory() == expected,.unexpectedZoneInventory)
+                for (label,value) in finalValues {try context.verifyRecord(try await context.read(context.id(label)),id:context.id(label),value:value)}
                 // Fresh absence, creation response, empty check and final
                 // exact synthetic inventory above are required in this run.
                 let deleted = try await context.checked {
