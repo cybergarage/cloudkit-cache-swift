@@ -199,11 +199,20 @@ struct OnlineSaveIntent: Sendable {
 enum GroupSaveBase: Codable, Equatable {
     case confirmed(SaveBase)
     case after(UUID)
+    case unverifiedCreation
 }
 
 struct GroupMember: Codable, Equatable {
-    let mutation: PendingMutation
+    var mutation: PendingMutation
     var base: GroupSaveBase
+    var ancestor: ConflictAncestor? = nil
+    var intent: ConflictIntent? = nil
+
+    var effectiveAncestor: ConflictAncestor {
+        if let ancestor { return ancestor }
+        if case .confirmed(let server) = base { return .init(server) }
+        return .unknown
+    }
 }
 
 struct DurableWriteGroup: Codable, Equatable {
@@ -214,15 +223,32 @@ struct DurableWriteGroup: Codable, Equatable {
     /// Optional for existing v4 envelopes. Exact immutable member revision IDs
     /// only; an unassigned top-level conflict has no fabricated per-ID cause.
     var memberFailures: [UUID: GroupMemberFailure]? = nil
+    var mergeAttempts: Int? = nil
+    static let maximumMergeAttempts = 3
 
     var stateCode: Int32 {
         switch state { case .queued: return 0; case .reconciling: return 1; case .conflict: return 2 }
     }
     var ready: Bool {
-        stateCode != 2 && members.allSatisfy { if case .confirmed = $0.base { return true }; return false }
+        stateCode != 2 && members.allSatisfy { if case .after = $0.base { return false }; return true }
+    }
+    var requiresRebase: Bool {
+        members.contains { member in
+            switch member.base {
+            case .unverifiedCreation: return true
+            case .after: return false
+            case .confirmed(let base):
+                guard let ancestor=member.ancestor else { return false }
+                switch (ancestor,base) {
+                case (.record(let draft),.existing(let snapshot)): return !draft.matches(snapshot)
+                case (.absent,.confirmedAbsent): return false
+                default: return true
+                }
+            }
+        }
     }
     func validate(in scope: CacheScope) throws {
-        guard !members.isEmpty, members.count <= CloudKitCache.maximumBatch,
+        guard (0...Self.maximumMergeAttempts).contains(mergeAttempts ?? 0), !members.isEmpty, members.count <= CloudKitCache.maximumBatch,
               (0...CloudKitCache.maximumSendAttempts).contains(attempts),
               state != .queued || attempts == 0 else { throw CacheError.corruptedStore }
         var ids = Set<RecordID>(), revisions = Set<UUID>()
@@ -230,7 +256,15 @@ struct DurableWriteGroup: Codable, Equatable {
             let draft = member.mutation.draft
             try draft.validate(in: scope)
             guard ids.insert(draft.id).inserted, revisions.insert(member.mutation.revision).inserted else { throw CacheError.corruptedStore }
+            if case .record(let ancestor)? = member.ancestor {
+                try ancestor.validate(in: scope)
+                guard ancestor.id == draft.id, sameBytes(ancestor.recordType,draft.recordType) else { throw CacheError.corruptedStore }
+            }
+            if let intent = member.intent { guard members.count > 1, intent.data.count <= 64 * 1024 else { throw CacheError.corruptedStore } }
             switch member.base {
+            case .unverifiedCreation:
+                guard members.count > 1, state != .reconciling, attempts == 0,
+                      member.ancestor == .unknown else { throw CacheError.corruptedStore }
             case .confirmed(.existing(let snapshot)):
                 try snapshot.validate(in: scope)
                 guard snapshot.id == draft.id, sameBytes(snapshot.recordType,draft.recordType), snapshot.changeTag != nil else { throw CacheError.corruptedStore }
@@ -249,6 +283,8 @@ struct GroupSaveIntent {
     let draft: RecordDraft
     let expectation: LocalSaveExpectation
     let confirmedAbsent: Bool
+    var intent: ConflictIntent? = nil
+    var allowUnverifiedCreation: Bool = false
 }
 
 struct GroupSaveReceipt: Equatable {

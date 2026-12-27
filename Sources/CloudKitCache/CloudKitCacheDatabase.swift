@@ -357,11 +357,14 @@ public actor CloudKitCacheDatabase {
     /// Optional application convenience for callers that want an exact local
     /// group receipt. The SDK-shaped modifyRecords method uses this same path.
     /// This method does not wait for or imply a remote atomic acknowledgment.
-    public func saveAtomicGroup(_ records: [CKRecord]) async throws -> LocalAtomicGroupAcceptance {
+    public func saveAtomicGroup(_ records: [CKRecord], intents conflictIntents:[CKRecord.ID:ConflictIntent] = [:],
+                                unverifiedCreationIDs:Set<CKRecord.ID> = []) async throws -> LocalAtomicGroupAcceptance {
         try checkOpen();try Task.checkCancellation()
         guard writePolicy == .writeBack,atomicWriteBackGroups == .enabled else {throw CacheError.notImplemented}
         try cache.requireAtomicWriteBackGroups()
         guard (2...CloudKitCache.maximumBatch).contains(records.count) else {throw CacheError.limitExceeded}
+        let nativeIDs=Set(records.map(\.recordID))
+        guard Set(conflictIntents.keys).isSubset(of:nativeIDs),unverifiedCreationIDs.isSubset(of:nativeIDs) else {throw CacheError.invalidRecord}
         var distinct=Set<RecordID>(),intents:[OnlineSaveIntent]=[],local:[CKRecord.ID:CKRecord]=[:]
         // Prebuild all returned SDK-shaped local values before the durable
         // transaction. No post-commit materialization failure can report a
@@ -370,12 +373,17 @@ public actor CloudKitCacheDatabase {
             let id=RecordID(record.recordID);try id.validate(in:session.scope)
             guard distinct.insert(id).inserted else {throw CacheError.duplicateIdentifier}
             let expectation=try expectation(for:record)
+            if unverifiedCreationIDs.contains(record.recordID) {
+                guard record.recordChangeTag == nil,case .absent = expectation else {throw CacheError.unverifiedWriteBase}
+            }
             let draft=RecordDraft(snapshot:try RecordSnapshot(cloudKitRecord:record,completeness:.complete));try draft.validate(in:session.scope)
             intents.append(.init(draft:draft,expectation:expectation))
             local[record.recordID]=try NativeCloudKitWriteBackend.materialize(.init(revision:UUID(),draft:draft,base:.confirmedAbsent),scope:session.scope)
         }
         try Task.checkCancellation()
-        let receipt=try await cache.stageAtomicGroup(saving:intents,session:session)
+        let receipt=try await cache.stageAtomicGroup(saving:intents,session:session,
+            conflictIntents:Dictionary(uniqueKeysWithValues:conflictIntents.map{(RecordID($0.key),$0.value)}),
+            unverifiedCreationIDs:Set(unverifiedCreationIDs.map(RecordID.init)))
         // Admission may have committed before a later account switch. Reject
         // the stale response rather than expose old-account data; durable work
         // remains scoped to that account. No blind retry is implied.

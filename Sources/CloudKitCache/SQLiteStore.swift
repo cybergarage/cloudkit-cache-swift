@@ -625,7 +625,7 @@ final class SQLiteStore {
                 guard revisions.insert(rev).inserted else {throw CacheError.corruptedStore}
                 switch member.base {
                 case .after(let previous):guard let prior=latest[draft.id],prior.0==previous,sameBytes(prior.1,draft.recordType) else {throw CacheError.corruptedStore}
-                case .confirmed:guard latest[draft.id]==nil else {throw CacheError.corruptedStore}
+                case .confirmed,.unverifiedCreation:guard latest[draft.id]==nil else {throw CacheError.corruptedStore}
                 }
                 latest[draft.id]=(rev,draft.recordType)
                 index.insert(.init(sequence:sequence,name:draft.id.recordName,type:draft.recordType,revision:rev))
@@ -810,13 +810,14 @@ final class SQLiteStore {
                 // The latest never-dispatched singleton has no descendants
                 // for its only ID. Preserve v3 coalescing, including tail.
                 guard sameBytes(member.mutation.draft.recordType,draft.recordType) else {throw CacheError.invalidRecord}
-                var replacement=prior.group;replacement.members=[.init(mutation:mutation,base:member.base)]
+                var replacement=prior.group;replacement.members=[.init(mutation:mutation,base:member.base,ancestor:member.ancestor)]
                 guard let i=groups.firstIndex(where:{$0.sequence==prior.sequence}) else {throw CacheError.corruptedStore}
                 groups[i].group=replacement;try validateBudget(scope:scope,groups:groups)
                 try replaceGroup(scope:scope,stored:prior,group:replacement)
             } else {
                 let base=try baseFor(scope:scope,draft:draft,confirmedAbsent:confirmedAbsent,groups:groups)
-                let group=DurableWriteGroup(id:UUID(),members:[.init(mutation:mutation,base:base)],state:.queued,attempts:0)
+                let ancestor = latestMember(groups,id:draft.id).map { ConflictAncestor.record($0.1.mutation.draft) }
+                let group=DurableWriteGroup(id:UUID(),members:[.init(mutation:mutation,base:base,ancestor:ancestor)],state:.queued,attempts:0)
                 try validateBudget(scope:scope,groups:groups + [.init(sequence:0,group:group)])
                 _=try insertGroup(scopeKey:scope.storageKey,group:group,scope:scope)
             }
@@ -835,9 +836,21 @@ final class SQLiteStore {
             for intent in intents {
                 try intent.draft.validate(in:scope)
                 guard ids.insert(intent.draft.id).inserted else {throw CacheError.duplicateIdentifier}
-                try checkExpectation(scope:scope,id:intent.draft.id,expectation:intent.expectation,absent:intent.confirmedAbsent,groups:groups)
-                let base=try baseFor(scope:scope,draft:intent.draft,confirmedAbsent:intent.confirmedAbsent,groups:groups)
-                members.append(.init(mutation:.init(revision:UUID(),draft:intent.draft),base:base))
+                let prior = latestMember(groups,id:intent.draft.id)
+                let cached = try record(scope:scope,id:intent.draft.id)
+                let unknownCreation = intent.allowUnverifiedCreation && intent.expectation == .absent && !intent.confirmedAbsent &&
+                    prior == nil && cached == nil
+                let base: GroupSaveBase
+                if unknownCreation { base = .unverifiedCreation }
+                else {
+                    try checkExpectation(scope:scope,id:intent.draft.id,expectation:intent.expectation,absent:intent.confirmedAbsent,groups:groups)
+                    base = try baseFor(scope:scope,draft:intent.draft,confirmedAbsent:intent.confirmedAbsent,groups:groups)
+                }
+                let ancestor: ConflictAncestor?
+                if let prior { ancestor = .record(prior.1.mutation.draft) }
+                else if unknownCreation { ancestor = .unknown }
+                else { ancestor = nil }
+                members.append(.init(mutation:.init(revision:UUID(),draft:intent.draft),base:base,ancestor:ancestor,intent:intent.intent))
             }
             let group=DurableWriteGroup(id:UUID(),members:members,state:.queued,attempts:0)
             // Conservative envelope bound; no group is split at admission.
@@ -887,7 +900,7 @@ final class SQLiteStore {
             let groups=try readGroups(scope:scope)
             guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1,
                   expected == nil || stored.group == expected else {throw CacheError.outboxChanged}
-            var group=stored.group;guard group.attempts<CloudKitCache.maximumSendAttempts,
+            var group=stored.group;guard !group.requiresRebase, group.attempts<CloudKitCache.maximumSendAttempts,
                 try encodeGroup(group,scope:scope).count<=Self.maximumPayload else {throw CacheError.limitExceeded}
             for member in group.members {
                 guard case .confirmed(let base)=member.base else {throw CacheError.outboxChanged}
@@ -906,6 +919,99 @@ final class SQLiteStore {
             guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1,
                   expected == nil || stored.group == expected else {throw CacheError.outboxChanged}
             var group=stored.group;group.state = .conflict(reason);group.memberFailures=failures;try replaceGroup(scope:scope,stored:stored,group:group)
+        }
+    }
+
+    private func validateResolution(scope:CacheScope,expected:DurableWriteGroup,server:[RecordID:SaveBase]) throws {
+        guard expected.ready, expected.members.count>1,
+            Set(server.keys)==Set(expected.members.map(\.mutation.draft.id)) else {throw CacheError.outboxChanged}
+        for member in expected.members {
+            let draft=member.mutation.draft
+            if case .existing(let snapshot)?=server[draft.id] {
+                try snapshot.validate(in:scope)
+                guard snapshot.id==draft.id,sameBytes(snapshot.recordType,draft.recordType),snapshot.changeTag != nil
+                    else {throw CacheError.invalidRecord}
+            }
+        }
+    }
+
+    /// Caller has established exact fresh server state and proved the previous
+    /// attempt did not commit. This is not an ambiguous-outcome recovery path.
+    func rebaseGroup(scope:CacheScope,expected:DurableWriteGroup,merged:[RecordDraft],server:[RecordID:SaveBase]) throws {
+        try transaction {
+            var groups=try readGroups(scope:scope)
+            guard let i=groups.firstIndex(where:{$0.group==expected}) else {throw CacheError.outboxChanged}
+            try validateResolution(scope:scope,expected:expected,server:server)
+            guard (expected.mergeAttempts ?? 0)<DurableWriteGroup.maximumMergeAttempts,
+                merged.count==expected.members.count else {throw CacheError.limitExceeded}
+            var drafts:[RecordID:RecordDraft]=[:]
+            for draft in merged {
+                try draft.validate(in:scope)
+                guard drafts.updateValue(draft,forKey:draft.id)==nil else {throw CacheError.duplicateIdentifier}
+            }
+            var group=expected
+            for j in group.members.indices {
+                let member=group.members[j],id=member.mutation.draft.id
+                guard let draft=drafts[id],sameBytes(draft.recordType,member.mutation.draft.recordType),let base=server[id]
+                    else {throw CacheError.invalidRecord}
+                group.members[j].mutation = .init(revision:member.mutation.revision,draft:draft)
+                group.members[j].base = .confirmed(base)
+                group.members[j].ancestor = nil
+            }
+            group.state = .queued;group.attempts=0;group.memberFailures=nil
+            group.mergeAttempts=(expected.mergeAttempts ?? 0)+1
+            let prior=Dictionary(uniqueKeysWithValues:expected.members.map{($0.mutation.revision,$0.mutation.draft)})
+            // Before changing a predecessor's draft, retain the ancestor of any
+            // legacy dependent group lacking explicit ancestor evidence.
+            for k in groups.indices where k>i {
+                let old=groups[k];var replacement=old.group;var changed=false
+                for j in replacement.members.indices {
+                    if case .after(let revision)=replacement.members[j].base,
+                       let ancestor=prior[revision],replacement.members[j].ancestor==nil {
+                        replacement.members[j].ancestor = .record(ancestor);changed=true
+                    }
+                }
+                if changed {groups[k].group=replacement;try replaceGroup(scope:scope,stored:old,group:replacement)}
+            }
+            let old=groups[i];groups[i].group=group
+            try validateBudget(scope:scope,groups:groups)
+            try replaceGroup(scope:scope,stored:old,group:group)
+        }
+    }
+
+    /// Resolve this exact group to observed server state; no forged ACK. Keep
+    /// dependent operations with their original ancestor so their own handler
+    /// must explicitly evaluate any divergence before another send.
+    func useServerGroup(scope:CacheScope,expected:DurableWriteGroup,server:[RecordID:SaveBase],now:Date) throws {
+        try transaction {
+            let groups=try readGroups(scope:scope)
+            guard let stored=groups.first(where:{$0.group==expected}),now.timeIntervalSince1970.isFinite
+                else {throw CacheError.outboxChanged}
+            try validateResolution(scope:scope,expected:expected,server:server)
+            let prior=Dictionary(uniqueKeysWithValues:expected.members.map{($0.mutation.revision,$0.mutation.draft)})
+            var remaining=groups.filter{$0.sequence != stored.sequence}
+            for i in remaining.indices where remaining[i].sequence>stored.sequence {
+                let old=remaining[i];var replacement=old.group;var changed=false
+                for j in replacement.members.indices {
+                    if case .after(let revision)=replacement.members[j].base,let draft=prior[revision] {
+                        guard replacement.members.count>1,let base=server[draft.id] else {throw CacheError.pendingWork}
+                        if replacement.members[j].ancestor==nil {replacement.members[j].ancestor = .record(draft)}
+                        replacement.members[j].base = .confirmed(base);changed=true
+                    }
+                }
+                if changed {remaining[i].group=replacement;try replaceGroup(scope:scope,stored:old,group:replacement)}
+            }
+            var saved:[RecordSnapshot]=[],deleted:[RecordID]=[]
+            for (id,base) in server {
+                switch base {
+                case .existing(let row): saved.append(row)
+                case .confirmedAbsent: deleted.append(id)
+                }
+            }
+            try applyRows(table:.records,scope:scope,saved:saved,deleted:deleted,verifiedAt:now)
+            try resetCheckpointAfterDirectChange(scope:scope)
+            try removeGroup(scope:scope,stored:stored)
+            try validateBudget(scope:scope,groups:remaining)
         }
     }
 
@@ -940,6 +1046,9 @@ final class SQLiteStore {
             for j in replacement.members.indices {
                 if case .after(let prior)=replacement.members[j].base,let snapshot=acknowledged[prior] {
                     replacement.members[j].base = .confirmed(.existing(snapshot));changed=true
+                    if replacement.members.count == 1, replacement.requiresRebase {
+                        replacement.state = .conflict(.serverChanged)
+                    }
                 }
             }
             if changed {remaining[i].group=replacement;try replaceGroup(scope:scope,stored:old,group:replacement)}

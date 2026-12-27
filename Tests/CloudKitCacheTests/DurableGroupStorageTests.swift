@@ -97,6 +97,57 @@ final class DurableGroupStorageTests: XCTestCase {
         XCTAssertEqual(try store.pendingCounts(scope:scope("other-account")).count,0)
     }
 
+    func testUnknownCreationAndOpaqueIntentPersistUntilExactRebase() throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),url=try path()
+        var store:SQLiteStore?=try SQLiteStore(url:url)
+        let opaque=ConflictIntent(data:Data("opaque".utf8))
+        let first=try store!.enqueueGroup(scope:s,intents:[
+            .init(draft:.init(snapshot:row(a,1)),expectation:.absent,confirmedAbsent:false,intent:opaque,allowUnverifiedCreation:true),
+            intent(row(b,2),.absent,absent:true)])
+        store=nil;store=try SQLiteStore(url:url)
+        let pending=try XCTUnwrap(store!.nextReadyGroup(scope:s))
+        XCTAssertTrue(pending.requiresRebase)
+        XCTAssertEqual(pending.members[0].effectiveAncestor,.unknown)
+        XCTAssertEqual(pending.members[0].intent,opaque)
+        XCTAssertThrowsError(try store!.markGroupAttempt(scope:s,groupID:first.groupID))
+        try store!.rebaseGroup(scope:s,expected:pending,merged:pending.members.map(\.mutation.draft),
+                              server:[a:.confirmedAbsent,b:.confirmedAbsent])
+        let rebased=try XCTUnwrap(store!.nextReadyGroup(scope:s))
+        XCTAssertFalse(rebased.requiresRebase)
+        XCTAssertEqual(rebased.mergeAttempts,1)
+        XCTAssertEqual(rebased.members[0].mutation.revision,try rev(first,a))
+        XCTAssertEqual(rebased.members[0].intent,opaque)
+        XCTAssertThrowsError(try store!.rebaseGroup(scope:s,expected:pending,merged:pending.members.map(\.mutation.draft),
+                             server:[a:.confirmedAbsent,b:.confirmedAbsent]))
+        XCTAssertEqual(try store!.markGroupAttempt(scope:s,groupID:first.groupID).count,2)
+    }
+
+    func testMergedPredecessorRetainsDependentAncestorAndServerResolutionDoesNotACK() throws {
+        let s=try scope(),p=id("parent",s),a=id("a",s),b=id("b",s),url=try path(),store=try SQLiteStore(url:url)
+        let base=row(p,0)
+        try store.apply(scope:s,saved:[base],deleted:[],verifiedAt:.now)
+        let first=try store.enqueueGroup(scope:s,intents:[intent(row(p,1),.confirmed(changeTag:"base")),
+                                                           intent(row(a,1),.absent,absent:true)])
+        let second=try store.enqueueGroup(scope:s,intents:[intent(row(p,2),.pending(revision:try rev(first,p))),
+                                                            intent(row(b,2),.absent,absent:true)])
+        let pending=try XCTUnwrap(store.nextReadyGroup(scope:s))
+        try store.rebaseGroup(scope:s,expected:pending,
+                              merged:[.init(snapshot:row(p,10)),.init(snapshot:row(a,1))],
+                              server:[p:.existing(row(p,9,tag:"other")),a:.confirmedAbsent])
+        _=try store.markGroupAttempt(scope:s,groupID:first.groupID)
+        try store.acknowledgeGroup(scope:s,groupID:first.groupID,snapshots:[row(p,10,tag:"merged"),row(a,1,tag:"a-tag")],now:.now)
+        let dependent=try XCTUnwrap(store.nextReadyGroup(scope:s))
+        XCTAssertEqual(dependent.id,second.groupID)
+        XCTAssertEqual(dependent.members[0].effectiveAncestor,.record(.init(snapshot:row(p,1))))
+        XCTAssertTrue(dependent.requiresRebase)
+        XCTAssertThrowsError(try store.markGroupAttempt(scope:s,groupID:second.groupID))
+        XCTAssertThrowsError(try store.useServerGroup(scope:s,expected:dependent,server:[p:.existing(row(p,10,tag:"merged"))],now:.now))
+        try store.useServerGroup(scope:s,expected:dependent,server:[p:.existing(row(p,10,tag:"merged")),b:.confirmedAbsent],now:.now)
+        XCTAssertEqual(try store.pendingCounts(scope:s).count,0)
+        XCTAssertEqual(try store.record(scope:s,id:p)?.snapshot,row(p,10,tag:"merged"))
+        XCTAssertNil(try store.record(scope:s,id:b))
+    }
+
     private func legacyFixture(_ url:URL,scope:CacheScope,entries:[OutboxEntry],corruptLast:Bool=false) throws {
         // Build an empty local v4 fixture, then recreate a v3 pending table.
         var store:SQLiteStore?=try SQLiteStore(url:url);XCTAssertNotNil(store);store=nil
