@@ -240,6 +240,53 @@ final class SQLiteStore {
         }
     }
 
+    // Select the preview source in the same SQLite statement as the rows.
+    // A second cache instance may publish a complete traversal concurrently;
+    // never select a table using a checkpoint read from a different snapshot.
+    private var previewRowsSQL: String {
+        """
+        WITH staged AS (
+          SELECT 1 FROM zone_sync WHERE scope=?1 AND mode=0
+            AND last_complete IS NULL AND unavailable=0
+        )
+        SELECT record_name,record_type,verified_at,payload FROM records
+          WHERE scope=?1 AND NOT EXISTS(SELECT 1 FROM staged)
+        UNION ALL
+        SELECT record_name,record_type,verified_at,payload FROM zone_staging
+          WHERE scope=?1 AND EXISTS(SELECT 1 FROM staged)
+        """
+    }
+
+    func previewRecord(scope: CacheScope, id: RecordID) throws -> RecordSnapshot? {
+        let s = try statement("SELECT * FROM (\(previewRowsSQL)) WHERE record_name=?2")
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s); try bind(id.recordName, to: 2, s)
+        let result = sqlite3_step(s)
+        if result == SQLITE_DONE { return nil }
+        try require(result, SQLITE_ROW)
+        let record = try decode(s, scope: scope).snapshot
+        try require(sqlite3_step(s), SQLITE_DONE)
+        return record
+    }
+
+    func previewRecords(scope: CacheScope, recordType: String, after: String?, limit: Int) throws -> [RecordSnapshot] {
+        let s = try statement("""
+          SELECT * FROM (\(previewRowsSQL))
+          WHERE record_type=?2 AND record_name>?3 ORDER BY record_name LIMIT ?4
+          """)
+        defer { sqlite3_finalize(s) }
+        try bind(scope.storageKey, to: 1, s); try bind(recordType, to: 2, s)
+        try bind(after ?? "", to: 3, s)
+        try require(sqlite3_bind_int(s, 4, Int32(limit)))
+        var result: [RecordSnapshot] = []
+        while true {
+            let rc = sqlite3_step(s)
+            if rc == SQLITE_DONE { return result }
+            try require(rc, SQLITE_ROW)
+            result.append(try decode(s, scope: scope).snapshot)
+        }
+    }
+
     private enum RowTable: String { case records, staging = "zone_staging" }
 
     private func migrateToZoneCache() throws {

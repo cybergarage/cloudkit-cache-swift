@@ -77,6 +77,17 @@ let status = try await cache.zoneSyncStatus(session: session)
 
 A nil token starts a full traversal. Pages are stored in private staging across calls/relaunches. Existing displayed cache records remain stale but intact; absent records are removed only when the complete traversal is confirmed, and the new snapshot and final token publish atomically. Subsequent incremental pages atomically apply confirmed changes/deletions with the next token. The entire zone stays stale until the final page succeeds. No-change completion updates only a checkpoint timestamp, not all rows.
 
+For provisional presentation before an initial full traversal completes, use
+`previewRecord(id:session:)` or the bounded, keyset-paged
+`previewRecords(ofType:after:limit:session:)`. These local-only calls require a
+current verified session and read validated staged rows only while there is no
+previous complete traversal; otherwise they preserve the existing published
+snapshot. A returned row is a read-only display snapshot, not an edit witness.
+Use `zoneSyncStatus(session:)` to label an incomplete initial preview, and do not
+infer deletion, emptiness, or absence from missing rows. Normal cached reads,
+CAS, outbox, and atomic publication semantics are unchanged.
+
+
 The bounded `AsyncStream<CacheEvent>` is a coalescible local hint: requery on **any** event with the same active lease, not just recordsChanged. It finishes when the lease is invalidated. It contains neither user record content nor raw account IDs or tokens. The library does not itself subscribe to Push, poll, or start tasks on a schedule. Consumers may supply silent Push/foreground/manual refresh triggers. See [zone delta design](docs/zone-delta.md).
 
 ## Opt-in local-first saves
