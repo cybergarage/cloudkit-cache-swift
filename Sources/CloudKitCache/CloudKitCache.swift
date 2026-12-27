@@ -13,6 +13,7 @@ public actor CloudKitCache {
     public static let maximumSendAttempts = 3
     private let store: SQLiteStore
     private let backend: any CloudRecordBackend
+    private let conflictHandler: any ConflictHandler
     private let clock: @Sendable () -> Date
     private let maxAge: TimeInterval
     private nonisolated let writeMode: LocalWriteMode
@@ -40,6 +41,7 @@ public actor CloudKitCache {
 
     public init(fileURL: URL, backend: any CloudRecordBackend, maxAge: TimeInterval = 300,
                 writeMode: LocalWriteMode = .disabled, exclusiveOwner: Bool = false,
+                conflictHandler: any ConflictHandler = RejectConflictHandler(),
                 clock: @escaping @Sendable () -> Date = { .now }) throws {
         guard maxAge.isFinite, maxAge >= 0 else { throw CacheError.invalidRecord }
         if writeMode == .enabled, !(backend is any CloudWriteBackend) { throw CacheError.writesDisabled }
@@ -48,6 +50,7 @@ public actor CloudKitCache {
         self.onlineAtomicTransport = backend is any CloudAtomicWriteBackend
         self.fullBatchTransport = backend is any CloudFullRecordBatchBackend
         self.backend = backend; self.maxAge = maxAge; self.clock = clock; self.writeMode = writeMode
+        self.conflictHandler = conflictHandler
     }
 
     /// Invalidates any previous lease before asynchronously verifying identity.
@@ -553,12 +556,17 @@ public actor CloudKitCache {
     }
 
     /// Durable save-only group admission under the verified local lease.
-    func stageAtomicGroup(saving intents:[OnlineSaveIntent],session:CacheSession) throws -> GroupSaveReceipt {
+    func stageAtomicGroup(saving intents:[OnlineSaveIntent],session:CacheSession,
+                          conflictIntents:[RecordID:ConflictIntent] = [:],
+                          unverifiedCreationIDs:Set<RecordID> = []) throws -> GroupSaveReceipt {
         try verify(session);try Task.checkCancellation()
         try requireAtomicWriteBackGroups()
         guard strictRemoteWorker == nil else {throw CacheError.refreshInProgress}
+        let ids = Set(intents.map(\.draft.id))
+        guard Set(conflictIntents.keys).isSubset(of:ids), unverifiedCreationIDs.isSubset(of:ids) else {throw CacheError.invalidRecord}
         let receipt = try store.enqueueGroup(scope:session.scope,intents:intents.map{
-            .init(draft:$0.draft,expectation:$0.expectation,confirmedAbsent:absenceProofs.contains($0.draft.id))
+            .init(draft:$0.draft,expectation:$0.expectation,confirmedAbsent:absenceProofs.contains($0.draft.id),
+                  intent:conflictIntents[$0.draft.id],allowUnverifiedCreation:unverifiedCreationIDs.contains($0.draft.id))
         })
         absenceProofs.subtract(receipt.revisions.keys)
         publish(.recordsChanged,session:session)
@@ -851,6 +859,7 @@ public actor CloudKitCache {
 
     private enum AtomicGroupSyncStep {
         case acknowledged(Int)
+        case resolved
         case conflict(Int)
         case deferred
     }
@@ -861,6 +870,80 @@ public actor CloudKitCache {
         try store.markGroupConflict(scope:session.scope,groupID:group.id,reason:reason,failures:failures,expected:group)
         publish(.recordsChanged,session:session)
         return .conflict(group.members.count)
+    }
+
+    /// Read the complete group before invoking application code. No cache
+    /// projections or partial remote answers are used as merge ancestors.
+    private func authoritativeGroup(_ group:DurableWriteGroup,transport:any CloudAtomicWriteBackend,
+                                    session:CacheSession) async throws -> [RecordID:SaveBase]? {
+        var result:[RecordID:SaveBase]=[:]
+        for member in group.members {
+            let draft=member.mutation.draft
+            try await verifyRemotely(session)
+            let answer:BackendRecord
+            do {answer=try await transport.fetchRecord(id:draft.id,scope:session.scope)}
+            catch {try await verifyRemotely(session);return nil}
+            try await verifyRemotely(session);try Task.checkCancellation()
+            switch answer {
+            case .confirmedMissing(let id):
+                guard id==draft.id else {throw CacheError.invalidRecord}
+                result[id] = .confirmedAbsent
+            case .record(let current):
+                guard current.completeness == .complete,current.snapshot.id==draft.id,
+                      current.snapshot.changeTag != nil else {return nil}
+                try current.snapshot.validate(in:session.scope)
+                result[draft.id] = .existing(current.snapshot)
+            }
+        }
+        return result
+    }
+
+    /// Only a never-dispatched mismatch or a definitive atomic rejection may
+    /// enter this function. An uncertain response never invokes a handler.
+    private func resolveGroup(_ group:DurableWriteGroup,server:[RecordID:SaveBase],
+                              reason:WriteConflict,failures:[UUID:GroupMemberFailure]?=nil,
+                              safeCreation:Bool=false,session:CacheSession) throws -> AtomicGroupSyncStep {
+        let ids=Set(group.members.map{ $0.mutation.draft.id })
+        guard ids==Set(server.keys), (group.mergeAttempts ?? 0) < Self.maximumSendAttempts else {
+            return try persistGroupConflict(group,reason:.retryLimit,session:session)
+        }
+        let context=ConflictContext(members:group.members.map { member in
+            ConflictMember(id:member.mutation.draft.id,base:member.effectiveAncestor,
+                            ours:member.mutation.draft,theirs:ConflictAncestor(server[member.mutation.draft.id]!),
+                            intent:member.intent)
+        })
+        let resolution:ConflictResolution
+        if safeCreation {resolution = .merged(group.members.map(\.mutation.draft))}
+        else {
+            do {resolution=try conflictHandler.merge(context)}
+            catch {return try persistGroupConflict(group,reason:reason,failures:failures,session:session)}
+        }
+        try verify(session)
+        switch resolution {
+        case .unresolved:
+            return try persistGroupConflict(group,reason:reason,failures:failures,session:session)
+        case .merged(let drafts):
+            guard drafts.count==ids.count,Set(drafts.map(\.id))==ids else {
+                return try persistGroupConflict(group,reason:reason,failures:failures,session:session)
+            }
+            do {
+                let types=Dictionary(uniqueKeysWithValues:group.members.map {($0.mutation.draft.id,$0.mutation.draft.recordType)})
+                for draft in drafts {
+                    try draft.validate(in:session.scope)
+                    guard let type=types[draft.id],sameBytes(type,draft.recordType) else {throw CacheError.invalidRecord}
+                    if case .existing(let remote)? = server[draft.id],!sameBytes(remote.recordType,type) {throw CacheError.invalidRecord}
+                }
+                try store.rebaseGroup(scope:session.scope,expected:group,merged:drafts,server:server)
+            } catch CacheError.outboxChanged {throw CacheError.outboxChanged}
+            catch {return try persistGroupConflict(group,reason:reason,failures:failures,session:session)}
+        case .useServer:
+            do {try store.useServerGroup(scope:session.scope,expected:group,server:server,now:clock())}
+            catch CacheError.outboxChanged {throw CacheError.outboxChanged}
+            catch {return try persistGroupConflict(group,reason:reason,failures:failures,session:session)}
+        }
+        knownStale.subtract(ids);absenceProofs.subtract(ids)
+        publish(.recordsChanged,session:session)
+        return .resolved
     }
 
     /// Exact, complete original-base comparison. No shortcut for a member
@@ -875,52 +958,45 @@ public actor CloudKitCache {
         catch {try await verifyRemotely(session);return .deferred}
         try await verifyRemotely(session)
         guard atomic else {return try persistGroupConflict(group,reason:.unsupportedBase,session:session)}
-        var requests:[RecordSaveRequest]=[], failures:[UUID:GroupMemberFailure]=[:]
-        var provenUnchangedMutation=false
+        guard let server=try await authoritativeGroup(group,transport:transport,session:session) else {return .deferred}
+        var requests:[RecordSaveRequest]=[],failures:[UUID:GroupMemberFailure]=[:]
+        var provenUnchangedMutation=false,unverifiedCreation=false,dependencyDivergence=false
         for member in group.members {
             let mutation=member.mutation,draft=mutation.draft
-            guard case .confirmed(let original)=member.base else {throw CacheError.corruptedStore}
-            try await verifyRemotely(session)
-            let remote:BackendRecord
-            do {remote=try await transport.fetchRecord(id:draft.id,scope:session.scope)}
-            catch {try await verifyRemotely(session);return .deferred}
-            try await verifyRemotely(session);try Task.checkCancellation()
-            switch (original,remote) {
-            case (.confirmedAbsent,.confirmedMissing(let id)):
-                guard id==draft.id else {throw CacheError.invalidRecord}
-                requests.append(.init(revision:mutation.revision,draft:draft,base:.confirmedAbsent))
-            case (.confirmedAbsent,.record(let current)):
-                guard current.completeness == .complete,current.snapshot.id==draft.id else {return .deferred}
-                try current.snapshot.validate(in:session.scope)
-                failures[mutation.revision] = .conflict(.recordAlreadyExists)
-            case (.existing,.confirmedMissing(let id)):
-                guard id==draft.id else {throw CacheError.invalidRecord}
-                failures[mutation.revision] = .conflict(.remoteDeleted)
-            case (.existing(let base),.record(let current)):
-                guard current.completeness == .complete,current.snapshot.id==draft.id else {return .deferred}
-                let snapshot=current.snapshot;try snapshot.validate(in:session.scope)
-                guard sameBytes(snapshot.recordType,draft.recordType),let oldTag=base.changeTag,
-                      let currentTag=snapshot.changeTag,sameBytes(oldTag,currentTag),RecordDraft(snapshot:base).matches(snapshot) else {
-                    failures[mutation.revision] = .conflict(.serverChanged);continue
+            guard let remote=server[draft.id] else {throw CacheError.corruptedStore}
+            switch member.base {
+            case .unverifiedCreation:
+                unverifiedCreation=true
+                if case .existing = remote {failures[mutation.revision] = .conflict(.recordAlreadyExists)}
+                continue
+            case .after: throw CacheError.corruptedStore
+            case .confirmed(let original):
+                if member.effectiveAncestor != ConflictAncestor(original) {dependencyDivergence=true}
+                switch (original,remote) {
+                case (.confirmedAbsent,.confirmedAbsent): break
+                case (.confirmedAbsent,.existing): failures[mutation.revision] = .conflict(.recordAlreadyExists);continue
+                case (.existing,.confirmedAbsent): failures[mutation.revision] = .conflict(.remoteDeleted);continue
+                case (.existing(let base),.existing(let snapshot)):
+                    guard sameBytes(snapshot.recordType,draft.recordType),let oldTag=base.changeTag,
+                          let currentTag=snapshot.changeTag,sameBytes(oldTag,currentTag),RecordDraft(snapshot:base).matches(snapshot) else {
+                        failures[mutation.revision] = .conflict(.serverChanged);continue
+                    }
+                    if !draft.matches(base) {provenUnchangedMutation=true}
                 }
-                // A value-changing existing member that demonstrably remains
-                // at its original version is evidence this atomic transaction
-                // did not commit. Do not rely on a no-op fence alone to prove
-                // an uncertain creation never committed and was later deleted.
-                if !draft.matches(base) {provenUnchangedMutation=true}
-                requests.append(.init(revision:mutation.revision,draft:draft,base:.existing(snapshot)))
+                requests.append(.init(revision:mutation.revision,draft:draft,base:remote))
             }
         }
         try await verifyRemotely(session)
-        if !failures.isEmpty {
-            // Group-wide rejection. Record which members failed the preflight
-            // and which were never submitted, rather than claim partial work.
+        if !failures.isEmpty || unverifiedCreation || dependencyDivergence {
             for member in group.members where failures[member.mutation.revision] == nil {failures[member.mutation.revision] = .abortedPeer}
-            let reason:WriteConflict = group.state == .reconciling ? .ambiguousGroupOutcome : .conditionalSaveRejected
-            return try persistGroupConflict(group,reason:reason,failures:failures,session:session)
+            if group.state == .reconciling {
+                return try persistGroupConflict(group,reason:.ambiguousGroupOutcome,failures:failures,session:session)
+            }
+            let safeCreation=unverifiedCreation && !dependencyDivergence && failures.values.allSatisfy { $0 == .abortedPeer }
+            return try resolveGroup(group,server:server,reason:.conditionalSaveRejected,failures:failures,safeCreation:safeCreation,session:session)
         }
         guard requests.count == group.members.count else {throw CacheError.corruptedStore}
-        if group.state == .reconciling && !provenUnchangedMutation {
+        if group.state == .reconciling && (!provenUnchangedMutation || !(conflictHandler is RejectConflictHandler)) {
             // Even equivalent current values are not proof of our exact
             // operation's causal ACK. All-create absent is also ambiguous;
             // never resurrect a record after uncertain creation/deletion.
@@ -961,7 +1037,13 @@ public actor CloudKitCache {
             let byID=Dictionary(uniqueKeysWithValues:group.members.map{($0.mutation.draft.id,$0.mutation.revision)})
             guard Set(causes.keys).isSubset(of:Set(byID.keys)),causes.isEmpty || causes.values.contains(where:{if case .conflict=$0{return true};return false}) else {return .deferred}
             let exact=Dictionary(uniqueKeysWithValues:causes.map{(byID[$0.key]!,$0.value)})
-            return try persistGroupConflict(attempted,reason:.conditionalSaveRejected,failures:exact.isEmpty ? nil : exact,session:session)
+            if conflictHandler is RejectConflictHandler {
+                return try persistGroupConflict(attempted,reason:.conditionalSaveRejected,failures:exact.isEmpty ? nil : exact,session:session)
+            }
+            guard let current=try await authoritativeGroup(attempted,transport:transport,session:session) else {
+                return try persistGroupConflict(attempted,reason:.conditionalSaveRejected,failures:exact.isEmpty ? nil : exact,session:session)
+            }
+            return try resolveGroup(attempted,server:current,reason:.conditionalSaveRejected,failures:exact.isEmpty ? nil : exact,session:session)
         case .committed(let confirmations):
             do {try validateAtomicGroupAcknowledgement(confirmations,requests:requests,scope:session.scope)}
             catch {return .deferred}
@@ -1006,6 +1088,7 @@ public actor CloudKitCache {
             if ready.members.count > 1 {
                 switch try await syncAtomicGroup(ready,session:session) {
                 case .acknowledged(let count): announced += count
+                case .resolved: break
                 case .conflict(let count): conflicts += count
                 case .deferred: return .init(outcome:.deferred,acknowledged:announced,conflicts:conflicts,zone:nil)
                 }

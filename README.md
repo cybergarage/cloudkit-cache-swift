@@ -162,3 +162,7 @@ Tests use synthetic records, SQLite in isolated temporary directories and an inj
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
+
+### Atomic group conflict resolution
+
+Optional `ConflictHandler` implementations can resolve definitively rejected save-only atomic groups using complete base/local/server values. Reject is the default; Ours, Theirs and custom handlers are available. Opaque operation metadata and explicit unverified creation are opt-in. See [the conflict-handler contract](docs/conflict-handlers.md).

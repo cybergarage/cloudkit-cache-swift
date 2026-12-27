@@ -7,7 +7,7 @@ import XCTest
 /// Typed test transport simulates one atomic native outcome. No SDK account,
 /// record request, credentials or real CloudKit access occurs in this suite.
 private actor GroupFixture: CloudAtomicWriteBackend {
-    enum Mode: Sendable {case normal,failBeforeCommit,commitThenLoseReply,definiteRejection,malformedReply,holdAfterCommit}
+    enum Mode: Sendable {case normal,failBeforeCommit,commitThenLoseReply,definiteRejection,definiteRejectionOnce,malformedReply,holdAfterCommit}
     enum Failure: Error {case offline,lostReply,unexpectedSingleton}
     var scope:CacheScope,rows:[RecordID:RecordSnapshot]=[:],mode:Mode = .normal
     var calls:[[RecordSaveRequest]]=[],singletonCalls=0,fetchCount=0,atomicCapability=true
@@ -51,7 +51,10 @@ private actor GroupFixture: CloudAtomicWriteBackend {
         calls.append(saving);let selected=mode
         if selected == .failBeforeCommit {throw Failure.offline}
         var conflicts:[RecordID:GroupMemberFailure]=[:]
-        if selected == .definiteRejection, let first=saving.first {conflicts[first.draft.id] = .conflict(.conditionalSaveRejected)}
+        if selected == .definiteRejection || selected == .definiteRejectionOnce, let first=saving.first {
+            conflicts[first.draft.id] = .conflict(.conditionalSaveRejected)
+            if selected == .definiteRejectionOnce {mode = .normal}
+        }
         for request in saving {
             switch request.base {
             case .existing(let base):if rows[request.draft.id]?.changeTag != base.changeTag {conflicts[request.draft.id] = .conflict(.conditionalSaveRejected)}
@@ -427,6 +430,182 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
             XCTAssertEqual(originalReceipt,accepted.receipt);XCTAssertEqual(copyReceipt,accepted.receipt)
         }
         withExtendedLifetime(old){}
+    }
+
+    private struct RequireIntentMerge: ConflictHandler {
+        func merge(_ context:ConflictContext) throws -> ConflictResolution {
+            guard context.members.count==2,
+                  context.members.contains(where:{$0.intent?.data==Data([42]) && $0.base == .unknown && $0.theirs != .unknown}),
+                  context.members.allSatisfy({$0.theirs != .unknown}) else {return .unresolved}
+            return .merged(context.members.map(\.ours))
+        }
+    }
+
+    func testHandlerUsesWholeContextAndExplicitUnverifiedCreation()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+        await fake.seed(row(a,9,tag:"existing"));await fake.seed(row(b,0))
+        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:RequireIntentMerge())
+        let session=try await cache.activate(expected:s)
+        try await refresh(cache,session,[b])
+        _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.absent),intent(row(b,2),.confirmed(changeTag:"base"))],session:session,
+            conflictIntents:[a:ConflictIntent(data:Data([42]))],unverifiedCreationIDs:[a])
+        let result=try await cache.synchronize(session:session)
+        XCTAssertEqual(result.acknowledged,2)
+        let calls=await fake.log()
+        XCTAssertEqual(calls.count,1)
+        XCTAssertEqual(calls.first?.count,2)
+        guard case .existing(let base)?=calls.first?.first?.base else {XCTFail("no verified rebased base");return}
+        XCTAssertEqual(base.changeTag,"existing")
+    }
+
+    func testTheirsResolvesEntireGroupWithoutRemoteWrite()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+        for id in [a,b]{await fake.seed(row(id,0))}
+        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:TheirsConflictHandler())
+        let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
+        _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
+        await fake.seed(row(a,9,tag:"other"))
+        let result=try await cache.synchronize(session:session)
+        XCTAssertEqual(result.acknowledged,0);XCTAssertEqual(result.conflicts,0)
+        let calls=await fake.log()
+        XCTAssertTrue(calls.isEmpty)
+        let observedA=try await confirmed(cache,session,a),observedB=try await confirmed(cache,session,b)
+        XCTAssertEqual(observedA.fields["value"],.integer(9));XCTAssertEqual(observedB.fields["value"],.integer(0))
+    }
+
+    func testCustomHandlerNeverRetriesUnknownAtomicResponse()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+        for id in [a,b]{await fake.seed(row(id,0))}
+        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:OursConflictHandler())
+        let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
+        _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
+        await fake.setMode(.failBeforeCommit)
+        let first=try await cache.synchronize(session:session)
+        XCTAssertEqual(first.outcome,.deferred)
+        await fake.setMode(.normal)
+        let second=try await cache.synchronize(session:session)
+        XCTAssertEqual(second.conflicts,2)
+        let calls=await fake.log();XCTAssertEqual(calls.count,1)
+    }
+
+    /// Generic opaque integer operation fixture: the engine cannot interpret
+    /// the intent, and must preserve its original ancestor across dependencies.
+    private final class RelativeHandler: ConflictHandler, @unchecked Sendable {
+        private let lock=NSLock()
+        private var count=0
+        func invoked()->Int {lock.lock();defer{lock.unlock()};return count}
+        func merge(_ context:ConflictContext) throws -> ConflictResolution {
+            lock.lock();count+=1;lock.unlock()
+            var drafts:[RecordDraft]=[]
+            for member in context.members {
+                guard let intent=member.intent else {
+                    guard member.base==member.theirs else{return .unresolved}
+                    drafts.append(member.ours);continue
+                }
+                guard intent.data.count==1,let delta=intent.data.first,
+                      case .record(let base)=member.base,case .record(let server)=member.theirs,
+                      case .integer(let prior)?=base.fields["value"],
+                      case .integer(let local)?=member.ours.fields["value"],
+                      case .integer(let remote)?=server.fields["value"],
+                      prior+Int64(delta)==local else{return .unresolved}
+                var fields=server.fields;fields["value"] = .integer(remote+Int64(delta))
+                drafts.append(.init(id:member.id,recordType:member.ours.recordType,fields:fields))
+            }
+            return .merged(drafts)
+        }
+    }
+    private struct MalformedMerge:ConflictHandler {
+        enum Mode:Sendable {case missing,duplicate,foreign}
+        let mode:Mode
+        func merge(_ context:ConflictContext) throws -> ConflictResolution {
+            let first=context.members[0].ours
+            switch mode {
+            case .missing:return .merged([first])
+            case .duplicate:return .merged([first,first])
+            case .foreign:
+                let id=RecordID(recordName:"not-a-member",zoneName:first.id.zoneName,zoneOwnerName:first.id.zoneOwnerName)
+                return .merged([first,.init(id:id,recordType:first.recordType,fields:first.fields)])
+            }
+        }
+    }
+
+    func testDefinitiveCASRejectAfterDispatchAllowsOneWholeGroupRebase()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s),handler=RelativeHandler()
+        await fake.seed(row(a,10));await fake.seed(row(b,0))
+        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
+        let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
+        _=try await cache.stageAtomicGroup(saving:[intent(row(a,12),.confirmed(changeTag:"base")),intent(row(b,0),.confirmed(changeTag:"base"))],session:session,
+            conflictIntents:[a:.init(data:Data([2]))])
+        await fake.setMode(.definiteRejectionOnce)
+        let result=try await cache.synchronize(session:session)
+        XCTAssertEqual(result.acknowledged,2);XCTAssertEqual(handler.invoked(),1)
+        let calls=await fake.log();XCTAssertEqual(calls.count,2);XCTAssertTrue(calls.allSatisfy{$0.count==2})
+        let observed=await fake.remote(a);XCTAssertEqual(observed?.fields["value"],.integer(12))
+    }
+
+    func testRepeatedDefinitiveCASRejectsAreBoundedAcrossWholeGroup()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+        for id in [a,b]{await fake.seed(row(id,0))}
+        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:OursConflictHandler())
+        let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
+        _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
+        await fake.setMode(.definiteRejection)
+        let result=try await cache.synchronize(session:session,maxMutations:10)
+        XCTAssertEqual(result.conflicts,2)
+        let calls=await fake.log();XCTAssertEqual(calls.count,DurableWriteGroup.maximumMergeAttempts+1)
+        let singletonCount=await fake.singleCount();XCTAssertEqual(singletonCount,0)
+        let second=try await cache.synchronize(session:session);XCTAssertEqual(second.acknowledged,0)
+        let after=await fake.log();XCTAssertEqual(after.count,calls.count)
+    }
+
+    func testMalformedMergeCannotDispatchAnySubset()async throws {
+        for mode in [MalformedMerge.Mode.missing,.duplicate,.foreign] {
+            let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
+            for id in [a,b]{await fake.seed(row(id,0))}
+            let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:MalformedMerge(mode:mode))
+            let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
+            _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
+            await fake.seed(row(a,9,tag:"newer"))
+            let result=try await cache.synchronize(session:session)
+            XCTAssertEqual(result.conflicts,2)
+            let calls=await fake.log(),singletons=await fake.singleCount()
+            XCTAssertTrue(calls.isEmpty);XCTAssertEqual(singletons,0)
+        }
+    }
+
+    func testDependentRelativeOperationsRebaseAcrossChangedPredecessor()async throws {
+        let s=try scope(),a=id("value",s),b=id("peer1",s),c=id("peer2",s),fake=GroupFixture(s),handler=RelativeHandler()
+        await fake.seed(row(a,10));await fake.seed(row(b,0));await fake.seed(row(c,0))
+        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
+        let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b,c])
+        let first=try await cache.stageAtomicGroup(saving:[intent(row(a,12),.confirmed(changeTag:"base")),intent(row(b,0),.confirmed(changeTag:"base"))],session:session,
+            conflictIntents:[a:.init(data:Data([2]))])
+        _=try await cache.stageAtomicGroup(saving:[intent(row(a,15),.pending(revision:try XCTUnwrap(first.revisions[a]))),intent(row(c,0),.confirmed(changeTag:"base"))],session:session,
+            conflictIntents:[a:.init(data:Data([3]))])
+        await fake.seed(row(a,13,tag:"remote"))
+        let result=try await cache.synchronize(session:session)
+        XCTAssertEqual(result.acknowledged,4);XCTAssertEqual(handler.invoked(),2)
+        let calls=await fake.log();XCTAssertEqual(calls.count,2)
+        XCTAssertEqual(calls[0].first?.draft.fields["value"],.integer(15))
+        XCTAssertEqual(calls[1].first?.draft.fields["value"],.integer(18))
+        let final=await fake.remote(a);XCTAssertEqual(final?.fields["value"],.integer(18))
+    }
+
+    func testCommittedButLostACKNeverCallsRelativeHandlerOrReplaysDelta()async throws {
+        let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s),handler=RelativeHandler()
+        await fake.seed(row(a,10));await fake.seed(row(b,0))
+        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
+        let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
+        _=try await cache.stageAtomicGroup(saving:[intent(row(a,12),.confirmed(changeTag:"base")),intent(row(b,0),.confirmed(changeTag:"base"))],session:session,
+            conflictIntents:[a:.init(data:Data([2]))])
+        await fake.setMode(.commitThenLoseReply)
+        let first=try await cache.synchronize(session:session)
+        XCTAssertEqual(first.outcome,.deferred)
+        await fake.setMode(.normal)
+        let second=try await cache.synchronize(session:session)
+        XCTAssertEqual(second.conflicts,2);XCTAssertEqual(handler.invoked(),0)
+        let calls=await fake.log(),final=await fake.remote(a)
+        XCTAssertEqual(calls.count,1);XCTAssertEqual(final?.fields["value"],.integer(12))
     }
 
 }
