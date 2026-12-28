@@ -58,11 +58,13 @@ public enum ProbeTrialMode: String, Decodable, Sendable {
     case baseline
     /// Explicit opt-in to a different bounded sequence on the same five rows.
     case groupedWriteBack
+    case conflictHandlers
 
     public var stageSummary: String {
         switch self {
         case .baseline: return "signature/account, fresh empty zone, seed 5 synthetic rows, writeBack restart, writeThrough, online query/projection, atomic group/delete, competing CAS, delta/restart, inventory, optional cleanup"
         case .groupedWriteBack: return "signature/account, fresh empty zone, seed 5 synthetic rows, native full batch/editable copy, overlapping local groups queue/reopen, one-group ACK then successor, real stale atomic CAS/local discard, real commit-then-drop-ACK/reopen/ambiguity/leaf discard, inventory, optional cleanup"
+        case .conflictHandlers: return "signature/account, fresh empty zone, five synthetic rows, relative merge and durable restart, explicit unknown creation, dependencies, true native stale CAS, committed lost ACK, server choice and remote deletion, exact inventory/cleanup"
         }
     }
 }

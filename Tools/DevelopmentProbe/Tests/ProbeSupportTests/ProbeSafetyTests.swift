@@ -204,6 +204,27 @@ final class ProbeSafetyTests: XCTestCase {
         XCTAssertThrowsError(try parse(config(approvedZone:"CloudKitCacheProbe-BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",trialMode:"groupedWriteBack")).validate(requireExecution:true))
     }
 
+    func testConflictModeExplicitScopeAndOpaqueRelativeFence() throws {
+        let cfg=try parse(config(trialMode:"conflictHandlers"))
+        XCTAssertEqual(cfg.effectiveTrialMode,.conflictHandlers)
+        XCTAssertNoThrow(try cfg.validate(requireExecution:true))
+        XCTAssertTrue(cfg.effectiveTrialMode.stageSummary.contains("lost ACK"))
+        XCTAssertThrowsError(try parse(config(approvedZone:"CloudKitCacheProbe-BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",trialMode:"conflictHandlers")).validate(requireExecution:true))
+        let id=RecordID(recordName:"synthetic-a",zoneName:cfg.zoneName,zoneOwnerName:CKCurrentUserDefaultName)
+        let peer=RecordID(recordName:"synthetic-b",zoneName:cfg.zoneName,zoneOwnerName:CKCurrentUserDefaultName)
+        func draft(_ id:RecordID,_ n:Int64)->RecordDraft {
+            .init(id:id,recordType:cfg.recordType,fields:[cfg.numberField:.integer(n),cfg.textField:.string(id.recordName)])
+        }
+        let handler=ProbeRelativeHandler(numberField:cfg.numberField)
+        let increment=ConflictMember(id:id,base:.record(draft(id,10)),ours:draft(id,12),theirs:.record(draft(id,13)),intent:.init(data:Data([2])))
+        let unchanged=ConflictMember(id:peer,base:.record(draft(peer,2)),ours:draft(peer,2),theirs:.record(draft(peer,2)))
+        XCTAssertEqual(try handler.merge(.init(members:[increment,unchanged])),.merged([draft(id,15),draft(peer,2)]))
+        let absent=ConflictMember(id:peer,base:.record(draft(peer,2)),ours:draft(peer,2),theirs:.absent)
+        XCTAssertEqual(try handler.merge(.init(members:[increment,absent])),.unresolved)
+        let changed=ConflictMember(id:peer,base:.record(draft(peer,2)),ours:draft(peer,2),theirs:.record(draft(peer,3)))
+        XCTAssertEqual(try handler.merge(.init(members:[increment,changed])),.unresolved)
+    }
+
     func testGroupedDispatchGuardRejectsWrongScopeIDTypeFieldsAndBase() throws {
         let cfg=try parse(config(queryMode:"textNonempty",sortDateField:"date",trialMode:"groupedWriteBack"))
         let zone=CKRecordZone.ID(zoneName:cfg.zoneName,ownerName:CKCurrentUserDefaultName)

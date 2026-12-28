@@ -29,7 +29,7 @@ Requisite record-type queryability must already be supported. If any chosen type
 
 Create a private 0600 JSON config from the sample, outside version control, with:
 
-- explicitly select `trialMode: "baseline"` (legacy configs without a mode retain the original baseline) or `trialMode: "groupedWriteBack"`. Grouped mode is a new sequence and requires separate approval; it never runs after or silently replaces the baseline in the same zone. The grouped mode does not need query pagination, but uses the same independently verified existing fixture fields and optional Date field.
+- explicitly select `trialMode: "baseline"` (legacy configs without a mode retain the original baseline), `trialMode: "groupedWriteBack"`, or `trialMode: "conflictHandlers"`. Grouped mode is a new sequence and requires separate approval; it never runs after or silently replaces the baseline in the same zone. The grouped and conflict-handler modes do not need query pagination, but use the same independently verified existing fixture fields and optional Date field.
 
 - exact signed Development container and positively verified existing record type, numeric and String field names; explicitly select queryMode and optionally an already existing sortable Date field with sortDateField only for textNonempty;
 - a **fresh random UUID** zone name of the form `CloudKitCacheProbe-<uppercase UUID>`. Generate it once and have the operator approve the literal name before running, then repeat it in approvedZoneName. A mismatch or missing approvedZoneName blocks execution. Never use the example UUID. Only the current user's private database, owner `CKCurrentUserDefaultName`;
@@ -72,7 +72,37 @@ The fault adapters validate exact existing bases, IDs, type, field set, numeric 
 
 The program stops on the first failed, unexpected or uncertain stage. It reports only stage, generic error category / CloudKit error code, not raw record content, account or token. No blind resend, implicit recovery, broad zone listing, schema operation or automatic failure cleanup. If any stage fails, the newly created synthetic zone and scratch may remain; do not re-run against that name. Verify the specific previously approved zone read-only under separate approval and compare its inventory to the expected five names, then obtain explicit cleanup approval for that exact residual zone; never delete it based merely on the prefix. Any further attempt uses a new fresh literal approved UUID, and never treats the previous zone as test-owned by the new run. If cleanup acknowledgment is unknown, stop and verify existence separately before considering any action.
 
-This test harness is intentionally a macOS signed probe; normal iOS/macOS compile/fixture tests are maintained separately. Checks for real push delivery, process termination mid-transaction, multi-device APNs and production interoperability require independent test designs/approval. No live trial has been executed for this change.
+This test harness is intentionally a macOS signed probe; normal iOS/macOS compile/fixture tests are maintained separately. The conflict-handler mode has passed a separately approved isolated Development trial, including exact cleanup and absence verification. The caller must still independently approve and attest each new trial. Checks for real push delivery, process termination mid-transaction, multi-device APNs and production interoperability require independent test designs/approval.
+
+## Ordered conflict-handler live stages (not run in CI)
+
+This explicitly selected mode uses the same five synthetic row IDs and verified
+existing fields in one new, independently approved UUID zone. It exercises the
+merged library's generic opaque metadata using a fixture-only integer handler,
+never an application's schema or private data. It must not run with a prior
+trial's zone.
+
+| Stage | Expected native verification |
+| --- | --- |
+| Two local clients / durable reopen | Seed 10, independent +2 and +3, reopen one exact outbox/receipt, converge A15 with unchanged fence fields. |
+| Explicit unverified new record | Delete synthetic E only; independent explicit unknown creations 2 and 3 (one reopen) converge E5, no inferred absence. |
+| Dependent group rebase | Queue +2 then +3 over C10; external native +3 to C13; converge C18, preserving both intents. |
+| Definitive native stale CAS | After preflight, force one deliberate A15→18 competitor; native conditional atomic rejection must leave A18 and B value/tag unchanged. Rebase exact group once to A20. |
+| Genuine lost acknowledgement | Forward one real atomic A20→22 commit, drop its response, close/reopen; no handler call, no resend, retained ambiguous conflict, remote remains 22. |
+| Absolute server preference / missing fence | A external99 retained; remove synthetic D; relative handler refuses missing fence; Theirs accepts exact absent server group, C18 unchanged, D remains absent. |
+| Inventory and cleanup | Only A99, B2, C18, E5; exact fields/native tags; delete only newly created UUID zone once after independent exact verification, then require absence. |
+
+For this mode only, `cleanupOnSuccess=true` also authorizes one failure
+cleanup attempt **if explicitly included in the operator's prior approval**.
+It requires in-memory proof that this run established matching account,
+fresh exact zone absence, returned exact zone identity/capability and empty
+initial inventory; every currently present row must have a permitted synthetic
+ID/type/field set and one of the bounded test-stage values. Inventory is checked
+again immediately before dispatch. Ownership is consumed before deletion;
+uncertain delete outcomes or failed verification stop without retry. An
+ambiguous creation, unknown inventory, unauthorized cleanup or identity change
+must never delete anything. Other modes retain the original no-auto-failure-
+cleanup behavior. The isolated local synthetic scratch is retained on failure.
 
 ## Apple documentation
 

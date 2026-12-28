@@ -111,9 +111,10 @@ struct ProbeContext: Sendable {
                 return .development
             })
     }
-    func makeGroupedDatabase(file:URL, backend:(any CloudAtomicWriteBackend)? = nil) async throws -> CloudKitCacheDatabase {
+    func makeGroupedDatabase(file:URL, backend:(any CloudAtomicWriteBackend)? = nil,
+                             conflictHandler:any ConflictHandler = RejectConflictHandler()) async throws -> CloudKitCacheDatabase {
         let selected:any CloudAtomicWriteBackend=backend ?? writer
-        let cache=try CloudKitCache(fileURL:file,backend:selected,writeMode:.enabled,exclusiveOwner:true)
+        let cache=try CloudKitCache(fileURL:file,backend:selected,writeMode:.enabled,exclusiveOwner:true,conflictHandler:conflictHandler)
         return try await CloudKitCacheDatabase.connect(cache:cache,expectedScope:scope,readPolicy:.cacheOnly,
                                                       writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
     }
@@ -202,6 +203,7 @@ public struct DevelopmentProbe: Sendable {
 
     public func run() async throws {
         var stage = "signature-and-account"
+        var conflictOwned:ProbeContext?
         do {
             let context = try await ProbeContext.establish(configuration)
             print("PASS \(stage)")
@@ -215,6 +217,7 @@ public struct DevelopmentProbe: Sendable {
             let created = try await context.checked { try await context.database.save(CKRecordZone(zoneID:context.zone)) }
             try require(created.zoneID == context.zone && created.capabilities.contains(.atomic))
             try require(try await context.inventory().isEmpty,.zoneNotProvenEmpty)
+            if configuration.effectiveTrialMode == .conflictHandlers && configuration.cleanupOnSuccess {conflictOwned=context}
             print("PASS \(stage)")
 
             stage = "seed"
@@ -279,6 +282,11 @@ public struct DevelopmentProbe: Sendable {
                 try await GroupedDevelopmentProbe.resumeDropped(context,file:lostFile,proof:lost)
                 print("PASS \(stage)")
                 finalValues = GroupedProbeFixture.finalValues
+            case .conflictHandlers:
+                stage = "native-conflict-handlers"
+                try await ConflictDevelopmentProbe.run(context,scratch:scratch)
+                print("PASS \(stage)")
+                finalValues = ConflictDevelopmentProbe.finalValues
             }
 
             stage = "final-inventory"
@@ -297,6 +305,8 @@ public struct DevelopmentProbe: Sendable {
                 for (label,value) in finalValues {try context.verifyRecord(try await context.read(context.id(label)),id:context.id(label),value:value)}
                 // Fresh absence, creation response, empty check and final
                 // exact synthetic inventory above are required in this run.
+                // Deletion dispatch consumes ownership marker; never retry.
+                conflictOwned=nil
                 let deleted = try await context.checked {
                     try await context.database.deleteRecordZone(withID:context.zone)
                 }
@@ -311,7 +321,31 @@ public struct DevelopmentProbe: Sendable {
             print("PASS all requested stages")
         } catch {
             printRedactedFailure(error,stage:stage)
-            print("STOP; no automatic retry or failure cleanup; if created, the exact designated synthetic zone may remain")
+            if let context=conflictOwned {
+                do {
+                    try await context.verify()
+                    let inventory=try await context.inventory()
+                    try require(inventory.isSubset(of:Set(["a","b","c","d","e"].map(context.id))),.unexpectedZoneInventory)
+                    for id in inventory {
+                        let record=try await context.read(id)
+                        guard let number=context.count(record),
+                              ConflictDevelopmentProbe.allowedFailureValues[String(id.recordName.dropFirst("synthetic-".count))]?.contains(number)==true
+                        else {throw ProbeFailure.unexpectedZoneInventory}
+                        try context.verifyRecord(record,id:id,value:number)
+                    }
+                    try require(try await context.inventory()==inventory,.unexpectedZoneInventory)
+                    conflictOwned=nil
+                    let deleted=try await context.checked {try await context.database.deleteRecordZone(withID:context.zone)}
+                    try require(deleted==context.zone,.cleanupNotConfirmed)
+                    try await context.requireZoneMissing()
+                    print("PASS exact isolated conflict trial cleanup after failure")
+                } catch {
+                    printRedactedFailure(error,stage:"conflict-failure-cleanup")
+                    print("STOP; cleanup not confirmed; no retry")
+                }
+            } else {
+                print("STOP; no automatic retry or failure cleanup; if created, the exact designated synthetic zone may remain")
+            }
             throw error
         }
     }
