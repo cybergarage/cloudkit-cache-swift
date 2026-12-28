@@ -133,6 +133,32 @@ public actor CloudKitCache {
         return try store.records(scope: session.scope, recordType: type, after: recordName, limit: limit).map { lookup($0, checkpoint: checkpoint) }
     }
 
+    /// Provisional local presentation only. During an initial zone rebuild with
+    /// no previous complete traversal, this reads the validated staged rows.
+    /// Otherwise it reads the published cache, preserving any previous complete
+    /// snapshot throughout a rebuild. A nil result NEVER proves absence.
+    /// This does not create an observed version, absence witness or editable copy
+    /// and does not change the ordinary cache, checkpoint or outbox.
+    public func previewRecord(id: RecordID, session: CacheSession) throws -> RecordSnapshot? {
+        try Task.checkCancellation()
+        try verify(session); try id.validate(in: session.scope)
+        return try store.previewRecord(scope: session.scope, id: id)
+    }
+
+    /// Keyset-paged provisional snapshots for presentation. Individual rows
+    /// were validated before staging; the list may be incomplete or stale.
+    /// Use zoneSyncStatus to distinguish an incomplete initial traversal from
+    /// a previous completed snapshot. A missing row is not a deletion or
+    /// authoritative absence. Never use this page as an edit or CAS witness.
+    public func previewRecords(ofType type: String, after recordName: String? = nil,
+                               limit: Int = maximumBatch, session: CacheSession) throws -> [RecordSnapshot] {
+        try Task.checkCancellation()
+        try verify(session)
+        guard validIdentifier(type), recordName.map(validIdentifier) ?? true else { throw CacheError.invalidIdentifier }
+        guard (1...Self.maximumBatch).contains(limit) else { throw CacheError.limitExceeded }
+        return try store.previewRecords(scope: session.scope, recordType: type, after: recordName, limit: limit)
+    }
+
     /// Update/invalidate only locally after the caller's authoritative operation
     /// was confirmed. Entire batch is atomic; no partial record may be cached.
     public func applyCommittedChanges(saved: [ConfirmedRecord], deleted: [RecordID],
