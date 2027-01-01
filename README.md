@@ -1,3 +1,9 @@
+[![GitHub tag (latest SemVer)](https://img.shields.io/github/v/tag/cybergarage/cloudkit-stash)](https://github.com/cybergarage/cloudkit-stash/tags)
+[![Verify CloudKitStash](https://github.com/cybergarage/cloudkit-stash/actions/workflows/ci.yml/badge.svg)](https://github.com/cybergarage/cloudkit-stash/actions/workflows/ci.yml)
+[![Swift 6](https://img.shields.io/badge/Swift-6.0%2B-orange?logo=swift)](https://www.swift.org/)
+[![Platform](https://img.shields.io/badge/platform-iOS%2017%2B%20%7C%20macOS%2014%2B-lightgrey)](docs/getting-started.md)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 # CloudKitStash
 
 **Use familiar CloudKit calls with a persistent SQLite cache.** CloudKitStash
@@ -28,14 +34,14 @@ func loadRecord(_ id: CKRecord.ID, from db: any CloudKitDatabaseProtocol) async 
 
 ## Installation
 
-Before the first release, add the package in Xcode using
+In Xcode, add the package using
 `https://github.com/cybergarage/cloudkit-stash.git` and select the
 `CloudKitStash` product. For Swift Package Manager, add the dependency
 and product to the corresponding arrays in your manifest:
 
 ```swift
 // Package dependencies
-.package(url: "https://github.com/cybergarage/cloudkit-stash.git", branch: "main")
+.package(url: "https://github.com/cybergarage/cloudkit-stash.git", from: "1.0.0")
 
 // Target dependencies
 .product(name: "CloudKitStash", package: "cloudkit-stash")
