@@ -2,7 +2,7 @@
 import CloudKit
 
 /// SDK-native async signatures for dependency injection. Native CKDatabase
-/// and CloudKitCacheDatabase conform; conformance does not promise the latter
+/// and CloudKitStashDatabase conform; conformance does not promise the latter
 /// implements every operation (see the compatibility matrix).
 public protocol CloudKitDatabaseProtocol: Sendable {
     func record(for recordID: CKRecord.ID) async throws -> CKRecord
@@ -26,4 +26,4 @@ public protocol CloudKitDatabaseProtocol: Sendable {
     func deleteSubscription(withID subscriptionID: CKSubscription.ID) async throws -> CKSubscription.ID
 }
 extension CKDatabase: CloudKitDatabaseProtocol {}
-extension CloudKitCacheDatabase: CloudKitDatabaseProtocol {}
+extension CloudKitStashDatabase: CloudKitDatabaseProtocol {}

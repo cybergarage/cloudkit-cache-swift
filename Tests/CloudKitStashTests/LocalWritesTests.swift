@@ -3,7 +3,7 @@ import CloudKit
 import CSQLite
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 private actor WriteFixture: CloudWriteBackend {
     enum Fault: Error { case offline, responseLost }
@@ -91,27 +91,27 @@ final class LocalWritesTests: XCTestCase {
         .init(id: row.id, recordType: row.recordType, fields: ["count": .integer(value)])
     }
     private func temp() throws -> URL {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheWriteSynthetic-\(UUID().uuidString)")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashWriteSynthetic-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
         return directory.appendingPathComponent("durable.sqlite")
     }
-    private func cache(_ url: URL, _ backend: any CloudRecordBackend) throws -> CloudKitCache {
-        try CloudKitCache(fileURL: url, backend: backend, writeMode: .enabled)
+    private func cache(_ url: URL, _ backend: any CloudRecordBackend) throws -> CloudKitStash {
+        try CloudKitStash(fileURL: url, backend: backend, writeMode: .enabled)
     }
     private func expect(_ expected: CacheError, _ action: () async throws -> Void) async {
         do { try await action(); XCTFail("Expected \(expected)") }
         catch { XCTAssertEqual(error as? CacheError, expected) }
     }
-    private func pending(_ cache: CloudKitCache, _ id: RecordID, _ session: CacheSession,
+    private func pending(_ cache: CloudKitStash, _ id: RecordID, _ session: CacheSession,
                          file: StaticString = #filePath, line: UInt = #line) async throws -> PendingRecord {
         guard case .pending(let value) = try await cache.record(id: id, session: session) else {
             XCTFail("Expected pending projection", file: file, line: line); throw CacheError.invalidRecord
         }
         return value
     }
-    private func confirmed(_ cache: CloudKitCache, _ id: RecordID, _ session: CacheSession) async throws -> RecordSnapshot {
+    private func confirmed(_ cache: CloudKitStash, _ id: RecordID, _ session: CacheSession) async throws -> RecordSnapshot {
         let local = try await cache.record(id: id, session: session)
         switch local {
         case .confirmed(.hit(let row)), .confirmed(.stale(let row)): return row.snapshot
@@ -121,7 +121,7 @@ final class LocalWritesTests: XCTestCase {
 
     func testReadOnlyDefaultAndNoUnverifiedCreationOrPartialSave() async throws {
         let s = try scope(), fixture = WriteFixture(scope: s), record = row(scope: s)
-        let readonly = try CloudKitCache(fileURL: temp(), backend: fixture)
+        let readonly = try CloudKitStash(fileURL: temp(), backend: fixture)
         let lease = try await readonly.activate(expected: s)
         await expect(.writesDisabled) { _ = try await readonly.save(self.draft(record, 1), completeness: .complete, session: lease) }
         let writable = try cache(temp(), fixture)
@@ -400,7 +400,7 @@ final class LocalWritesTests: XCTestCase {
 
     func testExistingV2ReplicaMigratesRetainingItsRecords() async throws {
         let s = try scope(), fixture = WriteFixture(scope: s), original = row(scope: s), url = try temp()
-        var initial: CloudKitCache? = try cache(url, fixture)
+        var initial: CloudKitStash? = try cache(url, fixture)
         let lease = try await initial!.activate(expected:s)
         await fixture.seed(original, scope: s)
         _ = try await initial!.refresh(id: original.id, session: lease)
@@ -421,7 +421,7 @@ final class LocalWritesTests: XCTestCase {
         let cache = try cache(temp(), fixture), lease = try await cache.activate(expected: s)
         _ = try await cache.refresh(id: original.id, session: lease)
         _ = try await cache.save(draft(original, 6), completeness: .complete, session: lease)
-        for _ in 0..<CloudKitCache.maximumSendAttempts {
+        for _ in 0..<CloudKitStash.maximumSendAttempts {
             await fixture.setBehavior(.failBeforeCommit)
             let result = try await cache.synchronize(session: lease)
             XCTAssertEqual(result.outcome, .deferred)
@@ -431,7 +431,7 @@ final class LocalWritesTests: XCTestCase {
         let conflict = try await pending(cache, original.id, lease)
         XCTAssertEqual(conflict.state, .conflict(.retryLimit))
         let log = await fixture.requestLog()
-        XCTAssertEqual(log.count, CloudKitCache.maximumSendAttempts)
+        XCTAssertEqual(log.count, CloudKitStash.maximumSendAttempts)
     }
 
     func testExplicitAutomaticOptInDispatchesOneWorker() async throws {

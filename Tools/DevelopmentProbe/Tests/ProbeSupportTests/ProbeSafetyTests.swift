@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import CloudKit
-import CloudKitCache
+import CloudKitStash
 import Foundation
 import XCTest
 @testable import ProbeSupport
@@ -8,7 +8,7 @@ import XCTest
 final class ProbeSafetyTests: XCTestCase {
     // Pure fixture configuration; these names are never passed to CloudKit.
     private func config(container:String = "iCloud.example.synthetic",
-                        zone:String = "CloudKitCacheProbe-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+                        zone:String = "CloudKitStashProbe-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
                         account:String? = String(repeating:"a",count:64),
                         recordType:String = "Example", numberField:String = "number",
                         textField:String = "text", schemaConfirmed:Bool = true, approvedZone:String? = nil,
@@ -40,14 +40,14 @@ final class ProbeSafetyTests: XCTestCase {
     func testExactFreshZoneSyntaxAndExistingSchemaConfirmation() throws {
         XCTAssertNoThrow(try parse(config()).validate(requireExecution:true))
         XCTAssertThrowsError(try parse(config(zone:"defaultZone")).validate(requireExecution:true))
-        XCTAssertThrowsError(try parse(config(zone:"CloudKitCacheProbe-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA-extra")).validate(requireExecution:true))
-        XCTAssertThrowsError(try parse(config(zone:"CloudKitCacheProbe-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")).validate(requireExecution:true))
+        XCTAssertThrowsError(try parse(config(zone:"CloudKitStashProbe-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA-extra")).validate(requireExecution:true))
+        XCTAssertThrowsError(try parse(config(zone:"CloudKitStashProbe-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")).validate(requireExecution:true))
         XCTAssertThrowsError(try parse(config(schemaConfirmed:false)).validate(requireExecution:true)) {
             XCTAssertEqual($0 as? ProbeFailure,.schemaNotConfirmed)
         }
         XCTAssertNoThrow(try parse(config(account:nil,schemaConfirmed:false)).validate(requireExecution:false))
         XCTAssertThrowsError(try parse(config(account:nil)).validate(requireExecution:true))
-        XCTAssertThrowsError(try parse(config(approvedZone:"CloudKitCacheProbe-BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB")).validate(requireExecution:true))
+        XCTAssertThrowsError(try parse(config(approvedZone:"CloudKitStashProbe-BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB")).validate(requireExecution:true))
         XCTAssertThrowsError(try parse(config(account:"not-a-digest")).validate(requireExecution:true))
     }
     func testOnlyExplicitSignedDevelopmentAndExactContainer() throws {
@@ -72,7 +72,7 @@ final class ProbeSafetyTests: XCTestCase {
         XCTAssertThrowsError(try parse(config(container:"other.example")).validate(requireExecution:true))
     }
     func testRefuseInsecureOrLinkedConfiguration() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheProbeSafety-\(UUID())")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashProbeSafety-\(UUID())")
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,
                                                 attributes:[.posixPermissions:0o700])
         defer { try? FileManager.default.removeItem(at:dir) }
@@ -201,7 +201,7 @@ final class ProbeSafetyTests: XCTestCase {
         XCTAssertTrue(grouped.effectiveTrialMode.stageSummary.contains("drop-ACK"))
         XCTAssertFalse(baseline.effectiveTrialMode.stageSummary.contains("drop-ACK"))
         XCTAssertThrowsError(try parse(config(trialMode:"automatic")))
-        XCTAssertThrowsError(try parse(config(approvedZone:"CloudKitCacheProbe-BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",trialMode:"groupedWriteBack")).validate(requireExecution:true))
+        XCTAssertThrowsError(try parse(config(approvedZone:"CloudKitStashProbe-BBBBBBBB-BBBB-4BBB-8BBB-BBBBBBBBBBBB",trialMode:"groupedWriteBack")).validate(requireExecution:true))
     }
 
     func testGroupedDispatchGuardRejectsWrongScopeIDTypeFieldsAndBase() throws {

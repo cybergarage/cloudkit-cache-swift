@@ -2,7 +2,7 @@
 import CloudKit
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 private actor BatchFixture: CloudFullRecordBatchBackend, CloudWriteBackend, ZoneDeltaBackend {
     enum Failure: Error, Equatable { case offline, perRecord }
@@ -62,22 +62,22 @@ private actor BatchFixture: CloudFullRecordBatchBackend, CloudWriteBackend, Zone
         let r=CKRecord(recordType:"Example",recordID:id.cloudKitID);r["count"]=NSNumber(value:value);return r
     }
     private func make(_ scope: CacheScope, readPolicy: CloudKitReadPolicy = .remoteConfirmed) async throws ->
-        (CloudKitCacheDatabase,CloudKitCache,CacheSession,BatchFixture) {
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheFullBatchSynthetic-\(UUID())")
+        (CloudKitStashDatabase,CloudKitStash,CacheSession,BatchFixture) {
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashFullBatchSynthetic-\(UUID())")
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         addTeardownBlock { try FileManager.default.removeItem(at:dir) }
-        let fake=BatchFixture(scope), cache=try CloudKitCache(fileURL:dir.appendingPathComponent("store.sqlite"),backend:fake,writeMode:.enabled)
+        let fake=BatchFixture(scope), cache=try CloudKitStash(fileURL:dir.appendingPathComponent("store.sqlite"),backend:fake,writeMode:.enabled)
         let session=try await cache.activate(expected:scope)
         return (.init(cache:cache,session:session,readPolicy:readPolicy,writePolicy:.writeBack),cache,session,fake)
     }
     // XCTest async assertions must evaluate actor values outside autoclosures.
-    private func confirmed(_ cache:CloudKitCache,_ session:CacheSession,_ id:RecordID) async throws -> RecordSnapshot? {
+    private func confirmed(_ cache:CloudKitStash,_ session:CacheSession,_ id:RecordID) async throws -> RecordSnapshot? {
         switch try await cache.cachedRecord(id:id,session:session) {
         case .hit(let r),.stale(let r):return r.snapshot
         case .miss:return nil
         }
     }
-    private func seed(_ cache:CloudKitCache,_ session:CacheSession,_ rows:[RecordSnapshot]) async throws {
+    private func seed(_ cache:CloudKitStash,_ session:CacheSession,_ rows:[RecordSnapshot]) async throws {
         try await cache.applyCommittedChanges(saved:rows.map{.init(snapshot:$0,completeness:.complete)},deleted:[],session:session)
     }
     private func waitFor(_ fake:BatchFixture,_ n:Int) async throws {
@@ -171,7 +171,7 @@ private actor BatchFixture: CloudFullRecordBatchBackend, CloudWriteBackend, Zone
         let result=try await db.records(for:[a,b].map(\.cloudKitID))
         XCTAssertEqual((try result[a.cloudKitID]?.get()["count"] as? NSNumber)?.int64Value,1)
         XCTAssertThrowsError(try result[b.cloudKitID]?.get()){XCTAssertEqual($0 as? CacheError,.cacheMiss)}
-        let remote=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.remoteConfirmed,writePolicy:.writeBack)
+        let remote=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.remoteConfirmed,writePolicy:.writeBack)
         do{_=try await remote.records(for:[a.cloudKitID,a.cloudKitID]);XCTFail("duplicate accepted")}catch{XCTAssertEqual(error as? CacheError,.duplicateIdentifier)}
         let foreign=id("a",try .init(container:s.container,environment:s.environment,accountRecordName:s.accountRecordName,zoneName:"OtherZone",zoneOwnerName:s.zoneOwnerName))
         do{_=try await remote.records(for:[foreign.cloudKitID]);XCTFail("foreign accepted")}catch{XCTAssertEqual(error as? CacheError,.invalidIdentifier)}

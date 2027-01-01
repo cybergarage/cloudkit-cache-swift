@@ -2,7 +2,7 @@
 import CloudKit
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 /// Typed test transport simulates one atomic native outcome. No SDK account,
 /// record request, credentials or real CloudKit access occurs in this suite.
@@ -107,20 +107,20 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     private func row(_ id:RecordID,_ value:Int64,tag:String="base")->RecordSnapshot {.init(id:id,recordType:"Example",changeTag:tag,fields:["value":.integer(value)])}
     private func intent(_ row:RecordSnapshot,_ expected:LocalSaveExpectation)->OnlineSaveIntent {.init(draft:.init(snapshot:row),expectation:expected)}
     private func path()throws->URL {
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheAtomicGroupSyncSynthetic-\(UUID())")
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashAtomicGroupSyncSynthetic-\(UUID())")
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700]);addTeardownBlock{try FileManager.default.removeItem(at:dir)};return dir.appendingPathComponent("store.sqlite")
     }
-    private func open(_ url:URL,_ fake:GroupFixture,_ s:CacheScope,exclusive:Bool=true)async throws->(CloudKitCache,CacheSession) {
-        let cache=try CloudKitCache(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:exclusive)
+    private func open(_ url:URL,_ fake:GroupFixture,_ s:CacheScope,exclusive:Bool=true)async throws->(CloudKitStash,CacheSession) {
+        let cache=try CloudKitStash(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:exclusive)
         return(cache,try await cache.activate(expected:s))
     }
-    private func pending(_ c:CloudKitCache,_ session:CacheSession,_ id:RecordID)async throws->PendingRecord {
+    private func pending(_ c:CloudKitStash,_ session:CacheSession,_ id:RecordID)async throws->PendingRecord {
         guard case .pending(let row)=try await c.record(id:id,session:session) else {throw CacheError.corruptedStore};return row
     }
-    private func confirmed(_ c:CloudKitCache,_ session:CacheSession,_ id:RecordID)async throws->RecordSnapshot {
+    private func confirmed(_ c:CloudKitStash,_ session:CacheSession,_ id:RecordID)async throws->RecordSnapshot {
         switch try await c.record(id:id,session:session){case .confirmed(.hit(let row)),.confirmed(.stale(let row)):return row.snapshot;default:throw CacheError.corruptedStore}
     }
-    private func refresh(_ c:CloudKitCache,_ session:CacheSession,_ ids:[RecordID])async throws {for id in ids{_=try await c.refresh(id:id,session:session)}}
+    private func refresh(_ c:CloudKitStash,_ session:CacheSession,_ ids:[RecordID])async throws {for id in ids{_=try await c.refresh(id:id,session:session)}}
     private func waitForSend(_ fake:GroupFixture)async throws {
         for _ in 0..<200{if await fake.entered(){return};try await Task.sleep(for:.milliseconds(5))};await fake.resume();throw CacheError.refreshInProgress
     }
@@ -148,12 +148,12 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testBeforeCommitFailureRetriesOnlyWholeOriginalBaseAfterRestart()async throws {
         let s=try scope(),p=id("fence",s),a=id("a",s),url=try path(),fake=GroupFixture(s)
         for id in [p,a]{await fake.seed(row(id,0))}
-        var cache:CloudKitCache?=try CloudKitCache(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true)
+        var cache:CloudKitStash?=try CloudKitStash(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true)
         var session=try await cache!.activate(expected:s);try await refresh(cache!,session,[p,a])
         let receipt=try await cache!.stageAtomicGroup(saving:[intent(row(p,0),.confirmed(changeTag:"base")),intent(row(a,3),.confirmed(changeTag:"base"))],session:session)
         await fake.setMode(.failBeforeCommit);let failed=try await cache!.synchronize(session:session);XCTAssertEqual(failed.outcome,.deferred)
         let pendingA=try await pending(cache!,session,a);XCTAssertEqual(pendingA.state,.reconciling);XCTAssertEqual(pendingA.revision,receipt.revisions[a])
-        await cache!.deactivate();cache=nil;cache=try CloudKitCache(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true);session=try await cache!.activate(expected:s)
+        await cache!.deactivate();cache=nil;cache=try CloudKitStash(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true);session=try await cache!.activate(expected:s)
         await fake.setMode(.normal);let done=try await cache!.synchronize(session:session);XCTAssertEqual(done.acknowledged,2)
         let calls=await fake.log();XCTAssertEqual(calls.count,2);XCTAssertEqual(calls[0],calls[1]);XCTAssertEqual(calls[0].count,2)
     }
@@ -161,12 +161,12 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testLostAcknowledgementConvergedValuesDoNotResolveDependentGroup()async throws {
         let s=try scope(),p=id("fence",s),a=id("a",s),b=id("b",s),url=try path(),fake=GroupFixture(s)
         for id in [p,a,b]{await fake.seed(row(id,0))}
-        var cache:CloudKitCache?=try CloudKitCache(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true)
+        var cache:CloudKitStash?=try CloudKitStash(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true)
         var session=try await cache!.activate(expected:s);try await refresh(cache!,session,[p,a,b])
         let first=try await cache!.stageAtomicGroup(saving:[intent(row(p,0),.confirmed(changeTag:"base")),intent(row(a,4),.confirmed(changeTag:"base"))],session:session)
         _=try await cache!.stageAtomicGroup(saving:[intent(row(p,0),.pending(revision:try XCTUnwrap(first.revisions[p]))),intent(row(b,5),.confirmed(changeTag:"base"))],session:session)
         await fake.setMode(.commitThenLoseReply);let failed=try await cache!.synchronize(session:session);XCTAssertEqual(failed.outcome,.deferred)
-        await cache!.deactivate();cache=nil;cache=try CloudKitCache(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true);session=try await cache!.activate(expected:s)
+        await cache!.deactivate();cache=nil;cache=try CloudKitStash(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true);session=try await cache!.activate(expected:s)
         await fake.setMode(.normal);let reconciled=try await cache!.synchronize(session:session)
         XCTAssertEqual(reconciled.outcome,.conflicts);XCTAssertEqual(reconciled.acknowledged,0)
         for id in [p,a,b]{let value=try await pending(cache!,session,id);XCTAssertEqual(value.state,.conflict(.ambiguousGroupOutcome))}
@@ -247,9 +247,9 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
         await fake.seed(row(a,0));await fake.seed(row(b,0));let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[a,b])
         _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
         await fake.setMode(.failBeforeCommit)
-        for _ in 0..<CloudKitCache.maximumSendAttempts {let result=try await cache.synchronize(session:session);XCTAssertEqual(result.outcome,.deferred)}
+        for _ in 0..<CloudKitStash.maximumSendAttempts {let result=try await cache.synchronize(session:session);XCTAssertEqual(result.outcome,.deferred)}
         let capped=try await cache.synchronize(session:session);XCTAssertEqual(capped.outcome,.conflicts)
-        let log=await fake.log();XCTAssertEqual(log.count,CloudKitCache.maximumSendAttempts)
+        let log=await fake.log();XCTAssertEqual(log.count,CloudKitStash.maximumSendAttempts)
         let value=try await pending(cache,session,a);XCTAssertEqual(value.state,.conflict(.retryLimit))
 
         let other=GroupFixture(s);await other.seed(row(a,0));await other.seed(row(b,0));let (cancelCache,lease)=try await open(path(),other,s);try await refresh(cancelCache,lease,[a,b])
@@ -288,7 +288,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testDefaultTransportUsesOneNativeShapedRequestAndStoresPerMemberStaleEvidence()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),url=try path()
         let fake=NativeRejectionFixture(s,[a:row(a,0),b:row(b,0)])
-        let cache=try CloudKitCache(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true),session=try await cache.activate(expected:s)
+        let cache=try CloudKitStash(fileURL:url,backend:fake,writeMode:.enabled,exclusiveOwner:true),session=try await cache.activate(expected:s)
         try await refresh(cache,session,[a,b])
         let receipt=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
         let result=try await cache.synchronize(session:session),counts=await fake.counts()
@@ -302,10 +302,10 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
         let s=try scope(),p=id("fence",s),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
         for id in [p,a,b]{await fake.seed(row(id,0))}
         let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[p,a,b])
-        let legacy=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack)
+        let legacy=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack)
         let lp=try await legacy.record(for:p.cloudKitID),la=try await legacy.record(for:a.cloudKitID)
         do{_=try await legacy.modifyRecords(saving:[lp,la],deleting:[]);XCTFail("legacy unexpectedly admitted group")}catch{XCTAssertEqual(error as? CacheError,.notImplemented)}
-        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,onlineAtomicOperations:.allowed,atomicWriteBackGroups:.enabled)
+        let db=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,onlineAtomicOperations:.allowed,atomicWriteBackGroups:.enabled)
         let original=try await db.record(for:a.cloudKitID),pValue=try await db.record(for:p.cloudKitID)
         let before=await fake.fetched(),edit=try await db.editableCopy(of:original)
         XCTAssertFalse(original === edit);XCTAssertNil(edit.recordChangeTag);edit["value"]=NSNumber(value:1)
@@ -329,12 +329,12 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testSDKGroupInvalidMemberStaleCopyAndCancellationAreAllOrNothing()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),c=id("c",s),fake=GroupFixture(s)
         await fake.seed(row(a,0));await fake.seed(row(b,0));let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[a,b])
-        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let db=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
         let aRecord=try await db.record(for:a.cloudKitID),bRecord=try await db.record(for:b.cloudKitID)
         let staleCopy=try await db.editableCopy(of:aRecord);aRecord["value"]=NSNumber(value:1)
         let arbitrary=CKRecord(recordType:"Example",recordID:c.cloudKitID);arbitrary["value"]=NSNumber(value:1)
         do{_=try await db.editableCopy(of:arbitrary);XCTFail("arbitrary object imported witness")}catch{XCTAssertEqual(error as? CacheError,.unverifiedWriteBase)}
-        let foreignFacade=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let foreignFacade=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
         do{_=try await foreignFacade.editableCopy(of:bRecord);XCTFail("foreign facade imported witness")}catch{XCTAssertEqual(error as? CacheError,.unverifiedWriteBase)}
         do{_=try await db.saveAtomicGroup([aRecord,arbitrary]);XCTFail("unverified absent accepted")}catch{XCTAssertEqual(error as? CacheError,.unverifiedWriteBase)}
         do{_=try await db.saveAtomicGroup([aRecord,aRecord]);XCTFail("duplicate accepted")}catch{XCTAssertEqual(error as? CacheError,.duplicateIdentifier)}
@@ -352,29 +352,29 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testSDKGroupReceiptScopedConflictEvidenceAndNoForeignAccount()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
         await fake.seed(row(a,0));await fake.seed(row(b,0));let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[a,b])
-        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let db=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
         let aa=try await db.record(for:a.cloudKitID),bb=try await db.record(for:b.cloudKitID);aa["value"]=NSNumber(value:1);bb["value"]=NSNumber(value:2)
         let accepted=try await db.saveAtomicGroup([aa,bb]);await fake.setMode(.definiteRejection);_=try await db.synchronize()
         let value=try await db.syncStatus(for:accepted.receipt)
         XCTAssertEqual(value,.pending(state:.conflict(.conditionalSaveRejected),memberFailures:[a:.conflict(.conditionalSaveRejected),b:.abortedPeer]))
         let other=try scope("different");await db.deactivate();await fake.setScope(other)
-        let otherFacade=try await CloudKitCacheDatabase.connect(cache:cache,expectedScope:other,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let otherFacade=try await CloudKitStashDatabase.connect(cache:cache,expectedScope:other,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
         do{_=try await otherFacade.syncStatus(for:accepted.receipt);XCTFail("old receipt exposed across account")}catch{XCTAssertEqual(error as? CacheError,.invalidScope)}
     }
 
     func testConfigurationRequiresExclusiveWriteBackWithoutChangingLegacyOnlineDefaults()async throws {
         let s=try scope(),fake=GroupFixture(s)
-        let shared=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:false)
-        do{_=try await CloudKitCacheDatabase.connect(cache:shared,expectedScope:s,writePolicy:.writeBack,atomicWriteBackGroups:.enabled);XCTFail("shared owner admitted grouped mode")}catch{XCTAssertEqual(error as? CacheError,.exclusiveOwnerRequired)}
-        let exclusive=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true)
-        do{_=try await CloudKitCacheDatabase.connect(cache:exclusive,expectedScope:s,writePolicy:.writeThrough,atomicWriteBackGroups:.enabled);XCTFail("writeThrough grouped opt-in accepted")}catch{XCTAssertEqual(error as? CacheError,.notImplemented)}
+        let shared=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:false)
+        do{_=try await CloudKitStashDatabase.connect(cache:shared,expectedScope:s,writePolicy:.writeBack,atomicWriteBackGroups:.enabled);XCTFail("shared owner admitted grouped mode")}catch{XCTAssertEqual(error as? CacheError,.exclusiveOwnerRequired)}
+        let exclusive=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true)
+        do{_=try await CloudKitStashDatabase.connect(cache:exclusive,expectedScope:s,writePolicy:.writeThrough,atomicWriteBackGroups:.enabled);XCTFail("writeThrough grouped opt-in accepted")}catch{XCTAssertEqual(error as? CacheError,.notImplemented)}
     }
 
     func testReceiptOnlyWholeDiscardRejectsDependentsAndOldLeaseThenResolvesTailFirst()async throws {
         let s=try scope(),p=id("fence",s),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
         for id in [p,a,b]{await fake.seed(row(id,0))}
         let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[p,a,b])
-        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let db=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
         let p1=try await db.record(for:p.cloudKitID),aValue=try await db.record(for:a.cloudKitID);aValue["value"]=NSNumber(value:1)
         let first=try await db.saveAtomicGroup([p1,aValue])
         let p2=try await db.record(for:p.cloudKitID),bValue=try await db.record(for:b.cloudKitID);bValue["value"]=NSNumber(value:2)
@@ -382,7 +382,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
         do{try await db.discardAtomicGroup(first.receipt);XCTFail("discarded group with dependent")}catch{XCTAssertEqual(error as? CacheError,.pendingWork)}
         do{try await cache.discardPending(id:p,expectedLatestRevision:try XCTUnwrap(second.receipt.memberRevisions[p]),session:session);XCTFail("split group")}catch{XCTAssertEqual(error as? CacheError,.pendingWork)}
         await db.deactivate()
-        let fresh=try await CloudKitCacheDatabase.connect(cache:cache,expectedScope:s,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let fresh=try await CloudKitStashDatabase.connect(cache:cache,expectedScope:s,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
         do{try await fresh.discardAtomicGroup(second.receipt);XCTFail("old lease discarded group")}catch{XCTAssertEqual(error as? CacheError,.invalidScope)}
         let effectiveB=try await fresh.record(for:b.cloudKitID),leaf=try await fresh.pendingAtomicGroup(for:effectiveB)
         let currentLeaf=try XCTUnwrap(leaf);XCTAssertEqual(currentLeaf.groupID,second.receipt.groupID);XCTAssertEqual(currentLeaf.memberRevisions,second.receipt.memberRevisions)
@@ -398,7 +398,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testDiscardCannotEraseReconcilingGroupAndNeverUndoesRemoteWrite()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
         await fake.seed(row(a,0));await fake.seed(row(b,0));let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,[a,b])
-        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let db=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
         let aa=try await db.record(for:a.cloudKitID),bb=try await db.record(for:b.cloudKitID);aa["value"]=NSNumber(value:1);bb["value"]=NSNumber(value:2)
         let accepted=try await db.saveAtomicGroup([aa,bb]);await fake.setMode(.commitThenLoseReply)
         let interrupted=try await db.synchronize();XCTAssertEqual(interrupted.outcome,.deferred)
@@ -415,7 +415,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
         let s=try scope(),ids=(0..<50).map{id("item-\($0)",s)},other=id("older",s),fake=GroupFixture(s)
         for id in ids+[other]{await fake.seed(row(id,0))}
         let (cache,session)=try await open(path(),fake,s);try await refresh(cache,session,ids+[other])
-        let db=CloudKitCacheDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
+        let db=CloudKitStashDatabase(cache:cache,session:session,readPolicy:.cacheOnly,writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
         // Keep enough older issued objects alive to fill the weak registry.
         var old:[CKRecord]=[]
         for _ in 0..<256{old.append(try await db.record(for:other.cloudKitID))}
@@ -444,7 +444,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testHandlerUsesWholeContextAndExplicitUnverifiedCreation()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
         await fake.seed(row(a,9,tag:"existing"));await fake.seed(row(b,0))
-        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:RequireIntentMerge())
+        let cache=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:RequireIntentMerge())
         let session=try await cache.activate(expected:s)
         try await refresh(cache,session,[b])
         _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.absent),intent(row(b,2),.confirmed(changeTag:"base"))],session:session,
@@ -461,7 +461,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testTheirsResolvesEntireGroupWithoutRemoteWrite()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
         for id in [a,b]{await fake.seed(row(id,0))}
-        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:TheirsConflictHandler())
+        let cache=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:TheirsConflictHandler())
         let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
         _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
         await fake.seed(row(a,9,tag:"other"))
@@ -476,7 +476,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testCustomHandlerNeverRetriesUnknownAtomicResponse()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
         for id in [a,b]{await fake.seed(row(id,0))}
-        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:OursConflictHandler())
+        let cache=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:OursConflictHandler())
         let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
         _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
         await fake.setMode(.failBeforeCommit)
@@ -532,7 +532,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testDefinitiveCASRejectAfterDispatchAllowsOneWholeGroupRebase()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s),handler=RelativeHandler()
         await fake.seed(row(a,10));await fake.seed(row(b,0))
-        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
+        let cache=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
         let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
         _=try await cache.stageAtomicGroup(saving:[intent(row(a,12),.confirmed(changeTag:"base")),intent(row(b,0),.confirmed(changeTag:"base"))],session:session,
             conflictIntents:[a:.init(data:Data([2]))])
@@ -546,7 +546,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testRepeatedDefinitiveCASRejectsAreBoundedAcrossWholeGroup()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
         for id in [a,b]{await fake.seed(row(id,0))}
-        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:OursConflictHandler())
+        let cache=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:OursConflictHandler())
         let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
         _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
         await fake.setMode(.definiteRejection)
@@ -562,7 +562,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
         for mode in [MalformedMerge.Mode.missing,.duplicate,.foreign] {
             let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s)
             for id in [a,b]{await fake.seed(row(id,0))}
-            let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:MalformedMerge(mode:mode))
+            let cache=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:MalformedMerge(mode:mode))
             let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
             _=try await cache.stageAtomicGroup(saving:[intent(row(a,1),.confirmed(changeTag:"base")),intent(row(b,2),.confirmed(changeTag:"base"))],session:session)
             await fake.seed(row(a,9,tag:"newer"))
@@ -576,7 +576,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testDependentRelativeOperationsRebaseAcrossChangedPredecessor()async throws {
         let s=try scope(),a=id("value",s),b=id("peer1",s),c=id("peer2",s),fake=GroupFixture(s),handler=RelativeHandler()
         await fake.seed(row(a,10));await fake.seed(row(b,0));await fake.seed(row(c,0))
-        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
+        let cache=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
         let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b,c])
         let first=try await cache.stageAtomicGroup(saving:[intent(row(a,12),.confirmed(changeTag:"base")),intent(row(b,0),.confirmed(changeTag:"base"))],session:session,
             conflictIntents:[a:.init(data:Data([2]))])
@@ -594,7 +594,7 @@ private actor NativeRejectionFixture: CloudAtomicWriteBackend {
     func testCommittedButLostACKNeverCallsRelativeHandlerOrReplaysDelta()async throws {
         let s=try scope(),a=id("a",s),b=id("b",s),fake=GroupFixture(s),handler=RelativeHandler()
         await fake.seed(row(a,10));await fake.seed(row(b,0))
-        let cache=try CloudKitCache(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
+        let cache=try CloudKitStash(fileURL:path(),backend:fake,writeMode:.enabled,exclusiveOwner:true,conflictHandler:handler)
         let session=try await cache.activate(expected:s);try await refresh(cache,session,[a,b])
         _=try await cache.stageAtomicGroup(saving:[intent(row(a,12),.confirmed(changeTag:"base")),intent(row(b,0),.confirmed(changeTag:"base"))],session:session,
             conflictIntents:[a:.init(data:Data([2]))])

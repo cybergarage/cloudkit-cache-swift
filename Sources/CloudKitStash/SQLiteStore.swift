@@ -516,7 +516,7 @@ final class SQLiteStore {
     }
     // v3 supports 100 distinct records each with a possibly attempted head
     // and latest tail. Retain all of them, including at the old size limit.
-    private static let maximumGroupMembersPerScope = CloudKitCache.maximumPendingRecords * 2
+    private static let maximumGroupMembersPerScope = CloudKitStash.maximumPendingRecords * 2
     private static let maximumGroupScopeBytes = maximumOutboxScopeBytes + 1_048_576
 
     private func migrateToGroups() throws {
@@ -558,7 +558,7 @@ final class SQLiteStore {
                 guard n > 0, n <= Self.maximumOutboxRecordBytes, let ptr = sqlite3_column_blob(query,4) else { throw CacheError.corruptedStore }
                 if previousScope != scopeKey { previousScope = scopeKey; previousZone = nil; records = 0; bytes = 0 }
                 records += 1; bytes += n
-                guard records <= CloudKitCache.maximumPendingRecords, bytes <= Self.maximumOutboxScopeBytes else { throw CacheError.corruptedStore }
+                guard records <= CloudKitStash.maximumPendingRecords, bytes <= Self.maximumOutboxScopeBytes else { throw CacheError.corruptedStore }
                 let entry: OutboxEntry
                 do { entry = try decoder.decode(OutboxEntry.self,from:Data(bytes:ptr,count:n)) } catch { throw CacheError.corruptedStore }
                 let id = entry.head.mutation.draft.id
@@ -677,7 +677,7 @@ final class SQLiteStore {
                 latest[draft.id]=(rev,draft.recordType)
                 index.insert(.init(sequence:sequence,name:draft.id.recordName,type:draft.recordType,revision:rev))
             }
-            guard index.count<=Self.maximumGroupMembersPerScope,latest.count<=CloudKitCache.maximumPendingRecords else {throw CacheError.corruptedStore}
+            guard index.count<=Self.maximumGroupMembersPerScope,latest.count<=CloudKitStash.maximumPendingRecords else {throw CacheError.corruptedStore}
             groups.append(.init(sequence:sequence,group:group))
         }
         let members=try statement("SELECT sequence,record_name,record_type,revision FROM pending_members WHERE scope=?")
@@ -844,7 +844,7 @@ final class SQLiteStore {
     private func validateBudget(scope:CacheScope,groups:[StoredGroup]) throws {
         var participants=0,bytes=0,ids=Set<RecordID>()
         for entry in groups {participants += entry.group.members.count;bytes += try encodeGroup(entry.group,scope:scope).count;ids.formUnion(entry.group.members.map{ $0.mutation.draft.id })}
-        guard participants<=Self.maximumGroupMembersPerScope,bytes<=Self.maximumGroupScopeBytes,ids.count<=CloudKitCache.maximumPendingRecords else {throw CacheError.limitExceeded}
+        guard participants<=Self.maximumGroupMembersPerScope,bytes<=Self.maximumGroupScopeBytes,ids.count<=CloudKitStash.maximumPendingRecords else {throw CacheError.limitExceeded}
     }
 
     func enqueue(scope:CacheScope,draft:RecordDraft,confirmedAbsent:Bool,expectation:LocalSaveExpectation?) throws -> SaveReceipt {
@@ -876,7 +876,7 @@ final class SQLiteStore {
     /// deliberately unreachable from the public SDK facade until the atomic
     /// transport/reconciliation phase can guarantee whole-group delivery.
     func enqueueGroup(scope:CacheScope,intents:[GroupSaveIntent]) throws -> GroupSaveReceipt {
-        guard (2...CloudKitCache.maximumBatch).contains(intents.count) else {throw CacheError.limitExceeded}
+        guard (2...CloudKitStash.maximumBatch).contains(intents.count) else {throw CacheError.limitExceeded}
         var receipt:GroupSaveReceipt?
         try transaction {
             let groups=try readGroups(scope:scope);var ids=Set<RecordID>(),members:[GroupMember]=[]
@@ -918,7 +918,7 @@ final class SQLiteStore {
         var request:RecordSaveRequest?
         try transaction {
             let stored=try exactSingleton(readGroups(scope:scope),id:id,revision:revision)
-            var group=stored.group;guard group.attempts<CloudKitCache.maximumSendAttempts,case .confirmed(let base)=group.members[0].base else {throw CacheError.limitExceeded}
+            var group=stored.group;guard group.attempts<CloudKitStash.maximumSendAttempts,case .confirmed(let base)=group.members[0].base else {throw CacheError.limitExceeded}
             group.state = .reconciling;group.attempts += 1
             try replaceGroup(scope:scope,stored:stored,group:group)
             request = .init(revision:revision,draft:group.members[0].mutation.draft,base:base)
@@ -947,7 +947,7 @@ final class SQLiteStore {
             let groups=try readGroups(scope:scope)
             guard let stored=groups.first(where:{$0.group.id==groupID}),stored.group.ready,stored.group.members.count>1,
                   expected == nil || stored.group == expected else {throw CacheError.outboxChanged}
-            var group=stored.group;guard !group.requiresRebase, group.attempts<CloudKitCache.maximumSendAttempts,
+            var group=stored.group;guard !group.requiresRebase, group.attempts<CloudKitStash.maximumSendAttempts,
                 try encodeGroup(group,scope:scope).count<=Self.maximumPayload else {throw CacheError.limitExceeded}
             for member in group.members {
                 guard case .confirmed(let base)=member.base else {throw CacheError.outboxChanged}

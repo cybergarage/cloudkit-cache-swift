@@ -22,7 +22,7 @@ protected local v4 group envelope; no CloudKit fields, indices, zones or
 record types are added. Existing v4 envelopes decode using optional fields.
 Downgrading a writer while pending new-format work exists is unsupported.
 
-Set the handler on `CloudKitCache(..., conflictHandler: handler)`. Supply
+Set the handler on `CloudKitStash(..., conflictHandler: handler)`. Supply
 metadata on the cache-only write-back facade:
 
 ```swift

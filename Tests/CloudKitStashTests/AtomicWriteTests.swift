@@ -3,7 +3,7 @@ import CloudKit
 import CSQLite
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 private actor AtomicFixture: CloudAtomicWriteBackend {
     enum Failure: Error { case offline, stale, lostReply }
@@ -86,17 +86,17 @@ final class AtomicWriteTests: XCTestCase {
     private func fixture(_ s: CacheScope, _ rows: [RecordSnapshot], policy: CloudKitWritePolicy = .writeBack,
                          online: OnlineAtomicOperations = .allowed, exclusive: Bool = true,
                          enabled: LocalWriteMode = .enabled) async throws ->
-        (CloudKitCacheDatabase, CloudKitCache, CacheSession, AtomicFixture, URL) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheAtomicSynthetic-\(UUID())")
+        (CloudKitStashDatabase, CloudKitStash, CacheSession, AtomicFixture, URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashAtomicSynthetic-\(UUID())")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: dir) }
         let url = dir.appendingPathComponent("store.sqlite")
         let fake = AtomicFixture(s)
         for row in rows { await fake.seed(row) }
-        let cache = try CloudKitCache(fileURL: url, backend: fake, writeMode: enabled, exclusiveOwner: exclusive)
+        let cache = try CloudKitStash(fileURL: url, backend: fake, writeMode: enabled, exclusiveOwner: exclusive)
         let lease = try await cache.activate(expected: s)
         for row in rows { _ = try await cache.refresh(id: row.id, session: lease) }
-        let db = CloudKitCacheDatabase(cache: cache, session: lease, readPolicy: .cacheOnly,
+        let db = CloudKitStashDatabase(cache: cache, session: lease, readPolicy: .cacheOnly,
                                        writePolicy: policy, onlineAtomicOperations: online)
         return (db, cache, lease, fake, url)
     }
@@ -104,7 +104,7 @@ final class AtomicWriteTests: XCTestCase {
         do { try await work(); XCTFail("Expected \(value)") }
         catch { XCTAssertEqual(error as? CacheError, value) }
     }
-    private func edit(_ db: CloudKitCacheDatabase, _ snapshot: RecordSnapshot, count: Int64) async throws -> CKRecord {
+    private func edit(_ db: CloudKitStashDatabase, _ snapshot: RecordSnapshot, count: Int64) async throws -> CKRecord {
         let record = try await db.record(for: snapshot.id.cloudKitID)
         record["count"] = NSNumber(value: count)
         return record
@@ -179,7 +179,7 @@ final class AtomicWriteTests: XCTestCase {
         let s = try scope(), a = row("a", s)
         let (db, _, _, fake, url) = try await fixture(s,[a], exclusive: true, enabled: .disabled)
         // Even a read-only second library connection cannot enter this store.
-        XCTAssertThrowsError(try CloudKitCache(fileURL: url, backend: fake)) { XCTAssertEqual($0 as? CacheError, .storeInUse) }
+        XCTAssertThrowsError(try CloudKitStash(fileURL: url, backend: fake)) { XCTAssertEqual($0 as? CacheError, .storeInUse) }
         await expect(.writesDisabled) { _ = try await db.deleteRecord(withID: a.id.cloudKitID) }
         let (shared, _, _, transport, _) = try await fixture(s,[a], exclusive: false)
         await expect(.exclusiveOwnerRequired) { _ = try await shared.deleteRecord(withID: a.id.cloudKitID) }

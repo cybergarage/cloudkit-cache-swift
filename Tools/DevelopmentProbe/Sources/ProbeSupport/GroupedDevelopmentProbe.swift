@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import CloudKit
-import CloudKitCache
+import CloudKitStash
 import Foundation
 
 /// Fixed synthetic labels and values. No record type/field/zone identifiers
@@ -160,15 +160,15 @@ struct GroupedDevelopmentProbe {
     private static func sameReceipt(_ a:LocalAtomicGroupReceipt,_ b:LocalAtomicGroupReceipt)throws {
         try require(a.groupID==b.groupID && a.memberRevisions==b.memberRevisions)
     }
-    private static func local(_ db:CloudKitCacheDatabase,_ c:ProbeContext,_ label:String,_ value:Int64)async throws -> CKRecord {
+    private static func local(_ db:CloudKitStashDatabase,_ c:ProbeContext,_ label:String,_ value:Int64)async throws -> CKRecord {
         let record=try await db.record(for:c.id(label))
         try require(record.recordID==c.id(label) && record.recordType==c.configuration.recordType && record.recordChangeTag==nil && c.count(record)==value && Set(record.allKeys())==c.configuration.fixtureFieldNames)
         return record
     }
-    private static func receipt(_ db:CloudKitCacheDatabase,_ record:CKRecord)async throws -> LocalAtomicGroupReceipt {
+    private static func receipt(_ db:CloudKitStashDatabase,_ record:CKRecord)async throws -> LocalAtomicGroupReceipt {
         guard let result=try await db.pendingAtomicGroup(for:record) else {throw ProbeFailure.unexpectedResult};return result
     }
-    private static func rejectOldReceipt(_ db:CloudKitCacheDatabase,_ receipt:LocalAtomicGroupReceipt)async throws {
+    private static func rejectOldReceipt(_ db:CloudKitStashDatabase,_ receipt:LocalAtomicGroupReceipt)async throws {
         do {_ = try await db.syncStatus(for:receipt);throw ProbeFailure.unexpectedResult}
         catch let error as CacheError where error == .invalidScope {}
     }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import CloudKit
-import CloudKitCache
+import CloudKitStash
 import Foundation
 
 func require(_ condition: Bool, _ failure: ProbeFailure = .unexpectedResult) throws {
@@ -104,17 +104,17 @@ struct ProbeContext: Sendable {
         guard let saved = result.saveResults[record.recordID] else { throw ProbeFailure.unexpectedResult }
         return try saved.get()
     }
-    func makeDatabase(file: URL, readPolicy: CloudKitReadPolicy, writePolicy: CloudKitWritePolicy) async throws -> CloudKitCacheDatabase {
-        try await CloudKitCacheDatabase.connect(fileURL:file,container:container,zoneID:zone,
+    func makeDatabase(file: URL, readPolicy: CloudKitReadPolicy, writePolicy: CloudKitWritePolicy) async throws -> CloudKitStashDatabase {
+        try await CloudKitStashDatabase.connect(fileURL:file,container:container,zoneID:zone,
             expectedScope:scope,readPolicy:readPolicy,writePolicy:writePolicy,verifiedEnvironment:{
                 try SignedCloudKitScope.current().requireDevelopment(container:configuration.containerIdentifier)
                 return .development
             })
     }
-    func makeGroupedDatabase(file:URL, backend:(any CloudAtomicWriteBackend)? = nil) async throws -> CloudKitCacheDatabase {
+    func makeGroupedDatabase(file:URL, backend:(any CloudAtomicWriteBackend)? = nil) async throws -> CloudKitStashDatabase {
         let selected:any CloudAtomicWriteBackend=backend ?? writer
-        let cache=try CloudKitCache(fileURL:file,backend:selected,writeMode:.enabled,exclusiveOwner:true)
-        return try await CloudKitCacheDatabase.connect(cache:cache,expectedScope:scope,readPolicy:.cacheOnly,
+        let cache=try CloudKitStash(fileURL:file,backend:selected,writeMode:.enabled,exclusiveOwner:true)
+        return try await CloudKitStashDatabase.connect(cache:cache,expectedScope:scope,readPolicy:.cacheOnly,
                                                       writePolicy:.writeBack,atomicWriteBackGroups:.enabled)
     }
 
@@ -207,7 +207,7 @@ public struct DevelopmentProbe: Sendable {
             print("PASS \(stage)")
             // Only synthetic local data goes into a newly created private
             // scratch directory. Retain it on failure, never touch app data.
-            let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheProbeLocal-\(UUID().uuidString)")
+            let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashProbeLocal-\(UUID().uuidString)")
             try FileManager.default.createDirectory(at:scratch,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
 
             stage = "fresh-zone"
@@ -415,8 +415,8 @@ public struct DevelopmentProbe: Sendable {
     }
     private func competingCAS(_ c:ProbeContext,file:URL) async throws {
         let latch = RaceLatch(), backend = CompetingCASBackend(context:c,native:c.writer,latch:latch)
-        let cache = try CloudKitCache(fileURL:file,backend:backend,writeMode:.enabled,exclusiveOwner:true)
-        let db = try await CloudKitCacheDatabase.connect(cache:cache,expectedScope:c.scope,readPolicy:.remoteConfirmed,writePolicy:.writeThrough)
+        let cache = try CloudKitStash(fileURL:file,backend:backend,writeMode:.enabled,exclusiveOwner:true)
+        let db = try await CloudKitStashDatabase.connect(cache:cache,expectedScope:c.scope,readPolicy:.remoteConfirmed,writePolicy:.writeThrough)
         let a = try await db.record(for:c.id("a")), e = try await db.record(for:c.id("e"))
         c.set(99,on:a); c.set(99,on:e)
         do {
@@ -435,7 +435,7 @@ public struct DevelopmentProbe: Sendable {
     }
     private func seedDelta(_ c:ProbeContext,file:URL) async throws {
         let trace = DeltaTrace(native:c.reader)
-        let cache = try CloudKitCache(fileURL:file,backend:trace)
+        let cache = try CloudKitStash(fileURL:file,backend:trace)
         let session = try await cache.activate(expected:c.scope)
         let initial = try await cache.refreshZone(session:session,maxPages:4,pageLimit:100)
         let flags = await trace.flags()
@@ -453,7 +453,7 @@ public struct DevelopmentProbe: Sendable {
     }
     private func resumedDelta(_ c:ProbeContext,file:URL) async throws {
         let trace = DeltaTrace(native:c.reader)
-        let cache = try CloudKitCache(fileURL:file,backend:trace)
+        let cache = try CloudKitStash(fileURL:file,backend:trace)
         let session = try await cache.activate(expected:c.scope)
         let result = try await cache.refreshZone(session:session,maxPages:4,pageLimit:100)
         let flags = await trace.flags()

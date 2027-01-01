@@ -2,7 +2,7 @@
 import CloudKit
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 private actor QueryFixture: CloudQueryBackend, CloudWriteBackend, ZoneDeltaBackend {
     enum Failure: Error, Equatable { case offline, perRecord, unexpected }
@@ -107,13 +107,13 @@ final class OnlineQueryTests: XCTestCase {
     }
     private func make(_ rows: [RecordSnapshot], scope: CacheScope, readPolicy: CloudKitReadPolicy = .cacheOnly,
                       writeMode: LocalWriteMode = .enabled) async throws ->
-        (CloudKitCacheDatabase, CloudKitCache, CacheSession, QueryFixture) {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheQuerySynthetic-\(UUID())")
+        (CloudKitStashDatabase, CloudKitStash, CacheSession, QueryFixture) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashQuerySynthetic-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: directory) }
         let fake = QueryFixture(scope)
         for row in rows { await fake.seed(row) }
-        let cache = try CloudKitCache(fileURL: directory.appendingPathComponent("store.sqlite"), backend: fake, writeMode: writeMode)
+        let cache = try CloudKitStash(fileURL: directory.appendingPathComponent("store.sqlite"), backend: fake, writeMode: writeMode)
         let session = try await cache.activate(expected: scope)
         _ = try await cache.refreshZone(session: session)
         return (.init(cache: cache, session: session, readPolicy: readPolicy, writePolicy: .writeBack), cache, session, fake)

@@ -1,6 +1,6 @@
 {
   "containerIdentifier": "iCloud.example.disposable-probe",
-  "zoneName": "CloudKitCacheProbe-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+  "zoneName": "CloudKitStashProbe-AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
   "accountSHA256": null,
   "approvedZoneName": null,
   "recordType": "ExistingExampleType",

@@ -3,7 +3,7 @@ import CSQLite
 import Darwin
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 private actor DeltaBackend: ZoneDeltaBackend {
     enum Failure: Error { case badRequest, network }
@@ -57,20 +57,20 @@ final class ZoneDeltaTests: XCTestCase {
         .init(modified: rows.map(confirmed), deleted: deleted, nextToken: token, moreComing: more)
     }
     private func temp() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheDeltaSynthetic-\(UUID().uuidString)")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashDeltaSynthetic-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: dir) }
         return dir.appendingPathComponent("cache.sqlite")
     }
-    private func cache(_ url: URL, _ backend: DeltaBackend, time: TimeInterval = 100) throws -> CloudKitCache {
-        try CloudKitCache(fileURL: url, backend: backend, clock: { Date(timeIntervalSince1970: time) })
+    private func cache(_ url: URL, _ backend: DeltaBackend, time: TimeInterval = 100) throws -> CloudKitStash {
+        try CloudKitStash(fileURL: url, backend: backend, clock: { Date(timeIntervalSince1970: time) })
     }
     private func expect(_ expected: CacheError, _ operation: () async throws -> Void) async {
         do { try await operation(); XCTFail("Expected \(expected)") }
         catch { XCTAssertEqual(error as? CacheError, expected) }
     }
-    private func assertSnapshot(_ cache: CloudKitCache, _ expected: RecordSnapshot, session: CacheSession, stale: Bool = false,
+    private func assertSnapshot(_ cache: CloudKitStash, _ expected: RecordSnapshot, session: CacheSession, stale: Bool = false,
                                 file: StaticString = #filePath, line: UInt = #line) async throws {
         let found = try await cache.cachedRecord(id: expected.id, session: session)
         switch found {

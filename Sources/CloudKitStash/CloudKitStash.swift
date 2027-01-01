@@ -5,7 +5,7 @@ import CloudKit
 /// Actor-isolated CloudKit replica cache with opt-in durable local-first saves.
 /// By default no CloudKit mutation is possible. Opt-in local saves can be
 /// synchronized from the durable outbox; online-only writes are strictly fenced.
-public actor CloudKitCache {
+public actor CloudKitStash {
     public static let maximumBatch = 100
     public static let maximumPages = 10
     public static let maximumConcurrentExactReads = 4

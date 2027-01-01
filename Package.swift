@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "cloudkit-cache-swift",
+    name: "CloudKitStash",
     platforms: [.iOS(.v17), .macOS(.v14)],
-    products: [.library(name: "CloudKitCache", targets: ["CloudKitCache"])],
+    products: [.library(name: "CloudKitStash", targets: ["CloudKitStash"])],
     targets: [
         .systemLibrary(name: "CSQLite"),
-        .target(name: "CloudKitCache", dependencies: ["CSQLite"]),
-        .testTarget(name: "CloudKitCacheTests", dependencies: ["CloudKitCache", "CSQLite"])
+        .target(name: "CloudKitStash", dependencies: ["CSQLite"]),
+        .testTarget(name: "CloudKitStashTests", dependencies: ["CloudKitStash", "CSQLite"])
     ]
 )

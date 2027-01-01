@@ -51,7 +51,7 @@ public struct NativeCloudKitReadBackend: ZoneDeltaBackend, CloudQueryBackend, Cl
     }
 
     public func fetchZoneChanges(scope: CacheScope, since token: ZoneChangeToken?, limit: Int) async throws -> ZoneChangePage {
-        guard (1...CloudKitCache.maximumBatch).contains(limit) else { throw CacheError.limitExceeded }
+        guard (1...CloudKitStash.maximumBatch).contains(limit) else { throw CacheError.limitExceeded }
         guard let identifier = container.containerIdentifier, sameBytes(identifier, scope.container),
               sameBytes(zoneID.zoneName, scope.zoneName), sameBytes(zoneID.ownerName, scope.zoneOwnerName),
               try verifiedEnvironment() == scope.environment else { throw CacheError.scopeChanged }
@@ -125,7 +125,7 @@ public struct NativeCloudKitReadBackend: ZoneDeltaBackend, CloudQueryBackend, Cl
     }
 
     public func fullRecords(for ids: [RecordID], scope: CacheScope) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
-        guard ids.count <= CloudKitCache.maximumBatch else { throw CacheError.limitExceeded }
+        guard ids.count <= CloudKitStash.maximumBatch else { throw CacheError.limitExceeded }
         var distinct = Set<RecordID>()
         for id in ids {
             try id.validate(in: scope)
@@ -143,7 +143,7 @@ public struct NativeCloudKitReadBackend: ZoneDeltaBackend, CloudQueryBackend, Cl
     public func projectedRecords(for ids: [RecordID], desiredKeys: [CKRecord.FieldKey],
                                  scope: CacheScope) async throws -> [CKRecord.ID: Result<CKRecord, Error>] {
         try validateProjection(desiredKeys)
-        guard ids.count <= CloudKitCache.maximumBatch else { throw CacheError.limitExceeded }
+        guard ids.count <= CloudKitStash.maximumBatch else { throw CacheError.limitExceeded }
         var distinct = Set<RecordID>()
         for id in ids {
             try id.validate(in: scope)
