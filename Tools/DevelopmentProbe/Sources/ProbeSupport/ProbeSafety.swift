@@ -96,7 +96,7 @@ public struct ProbeConfiguration: Decodable, Sendable {
     public let cleanupOnSuccess: Bool
 
     public func validate(requireExecution: Bool) throws {
-        let prefix = "CloudKitCacheProbe-"
+        let prefix = "CloudKitStashProbe-"
         guard containerIdentifier.hasPrefix("iCloud."), containerIdentifier.count <= 255,
               containerIdentifier.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) ||
                                                  ($0 >= 97 && $0 <= 122) || $0 == 46 || $0 == 45 }),

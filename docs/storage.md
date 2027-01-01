@@ -1,0 +1,9 @@
+# Storage and security
+
+Use a dedicated sandbox-protected, owner-only directory (0700) with a unique cache filename. The file is created with 0600 permissions, SQLite no-follow open, application ID and format version checks (v1/v2 first migrate to v3, then v3 to local v4; each migration is transactional and requires exclusive ownership; older libraries refuse v4); symlink/nonregular/hardlinked files, insecure permissions and unexpected WAL files are rejected. SQLite transactions use a rollback journal and full synchronization. A protected empty .owner-lock sidecar provides shared/exclusive advisory ownership between current library connections; leave this sidecar in place and do not use older versions or raw SQLite writers concurrently with an exclusive online-write owner. Corruption fails closed; this package never automatically deletes/repairs an unrelated file. In strictly read-only installations with no queued user work, explicitly discard/rebuild a known disposable replica only under the application's own policy after closing all handles. Once write mode has been used, the file may contain durable user edits: do not treat it as a disposable cache, delete it or exclude it as disposable data. The replica itself is not the authoritative server store.
+
+## Privacy and retention
+
+Records may contain sensitive data. SQLite is **not encrypted by this package**. Use platform sandbox and file protection appropriate to the application; protect the directory and SQLite journal, exclude strictly disposable derived caches from backups as appropriate; retain durable user outbox under your app data retention/backup policy, and handle sign-out/data erasure according to the application's privacy policy. The scope namespace is hashed, not a secret or encryption mechanism. This is not protection against an attacker with access as the same user or the app process.
+
+[Back to CloudKitStash](../README.md)

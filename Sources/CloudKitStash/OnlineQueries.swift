@@ -51,8 +51,8 @@ func validateProjection(_ keys: [CKRecord.FieldKey]?) throws {
 }
 
 func boundedQueryLimit(_ limit: Int) throws -> Int {
-    if limit == CKQueryOperation.maximumResults { return CloudKitCache.maximumBatch }
-    guard (1...CloudKitCache.maximumBatch).contains(limit) else { throw CacheError.limitExceeded }
+    if limit == CKQueryOperation.maximumResults { return CloudKitStash.maximumBatch }
+    guard (1...CloudKitStash.maximumBatch).contains(limit) else { throw CacheError.limitExceeded }
     return limit
 }
 

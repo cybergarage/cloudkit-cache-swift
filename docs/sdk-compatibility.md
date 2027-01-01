@@ -1,6 +1,6 @@
 # CloudKit-compatible async Swift database facade
 
-CloudKitCacheDatabase is a distinct actor/type, **not** a subclass of CKDatabase. Its methods use the Apple SDK's record and identifier types, argument labels and async result shapes where feasible. CloudKitDatabaseProtocol is an optional injection protocol to which native CKDatabase and the facade both conform. Exact declarations are compiler-checked against the SDK. The protocol uses explicit arguments; the concrete facade provides the SDK's default arguments. Replacing a variable with the facade does not imply full behavioral parity.
+CloudKitStashDatabase is a distinct actor/type, **not** a subclass of CKDatabase. Its methods use the Apple SDK's record and identifier types, argument labels and async result shapes where feasible. CloudKitDatabaseProtocol is an optional injection protocol to which native CKDatabase and the facade both conform. Exact declarations are compiler-checked against the SDK. The protocol uses explicit arguments; the concrete facade provides the SDK's default arguments. Replacing a variable with the facade does not imply full behavioral parity.
 
 ## Initialization and call sites
 
@@ -10,7 +10,7 @@ Given an app-owned signed CKContainer, an exact private custom zone, a verified 
 // Original:
 // let db = container.privateCloudDatabase
 // Compatibility facade:
-let db = try await CloudKitCacheDatabase.connect(
+let db = try await CloudKitStashDatabase.connect(
     fileURL: storeURL, container: container, zoneID: zoneID,
     expectedScope: scope, readPolicy: .cacheOnly, writePolicy: .writeBack,
     verifiedEnvironment: actualSignedCloudKitEnvironment
@@ -62,7 +62,7 @@ The example assumes a full existing cached record. A cache miss is unknown, not 
 | cross-zone, duplicate/overlapping IDs, unsupported values, limits | validation error before mutation | validation error before mutation |
 | zone/subscription administration, raw zone changes, unsupported SDK methods | notImplemented; no implicit native bypass | same |
 
-All modes use the exact private database/zone scope. Read-only injected cache rejects writes. Account/container status and system notifications remain original SDK APIs; no interception. [Issue #9](https://github.com/cybergarage/cloudkit-cache-swift/issues/9) describes the design. Query/projection/capability read is now a distinct online read-only exception to cacheOnly; zone/subscription administration and independent raw zone token traversal remain unimplemented.
+All modes use the exact private database/zone scope. Read-only injected cache rejects writes. Account/container status and system notifications remain original SDK APIs; no interception. [Issue #9](https://github.com/cybergarage/cloudkit-stash/issues/9) describes the design. Query/projection/capability read is now a distinct online read-only exception to cacheOnly; zone/subscription administration and independent raw zone token traversal remain unimplemented.
 
 ## Scoped online queries and projection
 
@@ -115,7 +115,7 @@ The optional `saveAtomicGroup(_:)` returns `LocalAtomicGroupAcceptance` directly
 ## Online atomic operations
 
 ```swift
-let db = try await CloudKitCacheDatabase.connect(
+let db = try await CloudKitStashDatabase.connect(
     fileURL: storeURL, container: container, zoneID: zoneID,
     expectedScope: scope, readPolicy: .remoteConfirmed,
     writePolicy: .writeThrough, verifiedEnvironment: actualSignedCloudKitEnvironment
@@ -129,7 +129,7 @@ let saved = try results.saveResults[first.recordID]!.get()
 try results.deleteResults[obsoleteID]!.get()
 ```
 
-Write-back callers may opt in at construction using `onlineAtomicOperations: .allowed`. This does not turn groups or deletes into offline work unless the independent `atomicWriteBackGroups: .enabled` opt-in is set for save-only groups; mixed/deletes remain online-only. Injected backends must implement CloudAtomicWriteBackend and explicitly create a CloudKitCache with `exclusiveOwner: true`. A protected advisory ownership lock excludes other current library connections to that store, including other processes. Use one coordinator per store; do not concurrently write the SQLite file directly or with older library versions that do not participate in this lock. No new CloudKit schema or record type.
+Write-back callers may opt in at construction using `onlineAtomicOperations: .allowed`. This does not turn groups or deletes into offline work unless the independent `atomicWriteBackGroups: .enabled` opt-in is set for save-only groups; mixed/deletes remain online-only. Injected backends must implement CloudAtomicWriteBackend and explicitly create a CloudKitStash with `exclusiveOwner: true`. A protected advisory ownership lock excludes other current library connections to that store, including other processes. Use one coordinator per store; do not concurrently write the SQLite file directly or with older library versions that do not participate in this lock. No new CloudKit schema or record type.
 
 The full request is bounded to at most 100 combined records, with a 1 MiB conservative encoded draft/base/ID budget; unsupported fields and excessive size fail rather than splitting. Exact zone capability .atomic and current account/lease are checked; scope-wide pending work, conflicts or busy synchronization prevent dispatch. Affected disposable replica rows and prior token/stage are invalidated before a single native request. Deletes may cascade, so any request that includes deletion invalidates the whole disposable zone replica, not the durable outbox or other scopes. Readback/reconciliation via refreshRecord(for:) or inbound-only refreshZone() is required after uncertainty or invalidation.
 

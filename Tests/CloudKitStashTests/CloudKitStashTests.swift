@@ -3,7 +3,7 @@ import CloudKit
 import Darwin
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 private actor FakeBackend: CloudRecordBackend {
     enum Failure: Error { case unavailable }
@@ -45,7 +45,7 @@ private actor FakeBackend: CloudRecordBackend {
 }
 
 @MainActor
-final class CloudKitCacheTests: XCTestCase {
+final class CloudKitStashTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 123_456)
     private func scope(_ account: String = "synthetic-a", environment: CloudEnvironment = .development,
                        container: String = "iCloud.example.cache", zone: String = "SyntheticZone",
@@ -62,7 +62,7 @@ final class CloudKitCacheTests: XCTestCase {
         .init(snapshot: record, completeness: .complete)
     }
     private func temp() throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheSynthetic-\(UUID().uuidString)")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashSynthetic-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: dir) }
@@ -75,7 +75,7 @@ final class CloudKitCacheTests: XCTestCase {
 
     func testPersistenceFreshnessZeroAndMissing() async throws {
         let s = try scope(), url = try temp(), backend = FakeBackend(scope: s)
-        let first = try CloudKitCache(fileURL: url, backend: backend, clock: { Date(timeIntervalSince1970: 123_456) })
+        let first = try CloudKitStash(fileURL: url, backend: backend, clock: { Date(timeIntervalSince1970: 123_456) })
         let lease = try await first.activate(expected: s)
         let a = record("one", scope: s, fields: ["count": .integer(0), "name": .string(""), "bytes": .data(Data())])
         try await first.applyCommittedChanges(saved: [confirmed(a)], deleted: [], session: lease)
@@ -84,7 +84,7 @@ final class CloudKitCacheTests: XCTestCase {
         let noValue = try await first.cachedRecord(id: record("missing", scope: s).id, session: lease)
         XCTAssertEqual(noValue, .miss)
         await first.deactivate()
-        let reopened = try CloudKitCache(fileURL: url, backend: backend, maxAge: 10,
+        let reopened = try CloudKitStash(fileURL: url, backend: backend, maxAge: 10,
                                          clock: { Date(timeIntervalSince1970: 123_467) })
         await expect(.unverifiedScope) { _ = try await reopened.cachedRecord(id: a.id, session: lease) }
         let newLease = try await reopened.activate(expected: s)
@@ -95,7 +95,7 @@ final class CloudKitCacheTests: XCTestCase {
 
     func testScopeNamespaceIsolationAndRevocation() async throws {
         let s = try scope(), backend = FakeBackend(scope: s)
-        let cache = try CloudKitCache(fileURL: temp(), backend: backend)
+        let cache = try CloudKitStash(fileURL: temp(), backend: backend)
         let lease = try await cache.activate(expected: s)
         let row = record("same-id", scope: s)
         try await cache.applyCommittedChanges(saved: [confirmed(row)], deleted: [], session: lease)
@@ -128,19 +128,19 @@ final class CloudKitCacheTests: XCTestCase {
     func testColdUnverifiedAccountDoesNotShowPersistedRecords() async throws {
         let s = try scope(), backend = FakeBackend(scope: s)
         let url = try temp()
-        let cache = try CloudKitCache(fileURL: url, backend: backend)
+        let cache = try CloudKitStash(fileURL: url, backend: backend)
         let lease = try await cache.activate(expected: s), row = record("one", scope: s)
         try await cache.applyCommittedChanges(saved: [confirmed(row)], deleted: [], session: lease)
         await cache.deactivate()
         await backend.setUnavailable(true)
-        let reopened = try CloudKitCache(fileURL: url, backend: backend)
+        let reopened = try CloudKitStash(fileURL: url, backend: backend)
         do { _ = try await reopened.activate(expected: s); XCTFail("Expected failure") } catch {}
         await expect(.unverifiedScope) { _ = try await reopened.cachedRecord(id: row.id, session: lease) }
     }
 
     func testExactTypePaginationAndBoundedBatch() async throws {
         let s = try scope(), backend = FakeBackend(scope: s)
-        let cache = try CloudKitCache(fileURL: temp(), backend: backend)
+        let cache = try CloudKitStash(fileURL: temp(), backend: backend)
         let lease = try await cache.activate(expected: s)
         let rows = [record("a", scope: s), record("b", scope: s), record("c", scope: s, type: "Other")]
         try await cache.applyCommittedChanges(saved: rows.map(confirmed), deleted: [], session: lease)
@@ -156,7 +156,7 @@ final class CloudKitCacheTests: XCTestCase {
 
     func testAtomicRollbackPartialOversizeAndDuplicate() async throws {
         let s = try scope(), backend = FakeBackend(scope: s)
-        let cache = try CloudKitCache(fileURL: temp(), backend: backend)
+        let cache = try CloudKitStash(fileURL: temp(), backend: backend)
         let lease = try await cache.activate(expected: s)
         let a = record("a", scope: s), big = record("big", scope: s, fields: ["blob": .data(Data(repeating: 1, count: 1_048_576))])
         let initial = record("keep", scope: s)
@@ -178,7 +178,7 @@ final class CloudKitCacheTests: XCTestCase {
 
     func testRefreshAuthoritativeDeletionAndWrongID() async throws {
         let s = try scope(), backend = FakeBackend(scope: s)
-        let cache = try CloudKitCache(fileURL: temp(), backend: backend)
+        let cache = try CloudKitStash(fileURL: temp(), backend: backend)
         let lease = try await cache.activate(expected: s)
         let a = record("a", scope: s), b = record("b", scope: s)
         await backend.setResponse(.record(confirmed(a)))
@@ -197,7 +197,7 @@ final class CloudKitCacheTests: XCTestCase {
 
     func testDelayedResponseCannotCrossAccountOrInvalidation() async throws {
         let s = try scope(), other = try scope("new"), backend = FakeBackend(scope: s)
-        let cache = try CloudKitCache(fileURL: temp(), backend: backend)
+        let cache = try CloudKitStash(fileURL: temp(), backend: backend)
         let lease = try await cache.activate(expected: s), a = record("a", scope: s)
         await backend.setResponse(.record(confirmed(a)))
         await backend.suspendFetch()
@@ -227,7 +227,7 @@ final class CloudKitCacheTests: XCTestCase {
 
     func testCancellationAndFailureDoNotApplyOrErase() async throws {
         let s = try scope(), backend = FakeBackend(scope: s)
-        let cache = try CloudKitCache(fileURL: temp(), backend: backend)
+        let cache = try CloudKitStash(fileURL: temp(), backend: backend)
         let lease = try await cache.activate(expected: s), a = record("a", scope: s)
         try await cache.applyCommittedChanges(saved: [confirmed(a)], deleted: [], session: lease)
         await backend.setResponse(nil)
@@ -248,11 +248,11 @@ final class CloudKitCacheTests: XCTestCase {
         try original.write(to: target)
         chmod(target.path, 0o600)
         try FileManager.default.createSymbolicLink(at: url, withDestinationURL: target)
-        XCTAssertThrowsError(try CloudKitCache(fileURL: url, backend: backend)) { XCTAssertEqual($0 as? CacheError, .insecureFile) }
+        XCTAssertThrowsError(try CloudKitStash(fileURL: url, backend: backend)) { XCTAssertEqual($0 as? CacheError, .insecureFile) }
         XCTAssertEqual(try Data(contentsOf: target), original)
         try FileManager.default.removeItem(at: url)
         try original.write(to: url); chmod(url.path, 0o600)
-        XCTAssertThrowsError(try CloudKitCache(fileURL: url, backend: backend))
+        XCTAssertThrowsError(try CloudKitStash(fileURL: url, backend: backend))
         XCTAssertEqual(try Data(contentsOf: url), original)
     }
 
@@ -262,15 +262,15 @@ final class CloudKitCacheTests: XCTestCase {
         let original = Data("synthetic".utf8)
         try original.write(to: target); chmod(target.path, 0o600)
         XCTAssertEqual(link(target.path, url.path), 0)
-        XCTAssertThrowsError(try CloudKitCache(fileURL: url, backend: backend)) { XCTAssertEqual($0 as? CacheError, .insecureFile) }
+        XCTAssertThrowsError(try CloudKitStash(fileURL: url, backend: backend)) { XCTAssertEqual($0 as? CacheError, .insecureFile) }
         XCTAssertEqual(try Data(contentsOf: target), original)
         try FileManager.default.removeItem(at: url)
         var header = Data("SQLite format 3\0".utf8)
         header.append(Data(repeating: 0, count: 84))
         try header.write(to: url); chmod(url.path, 0o644)
-        XCTAssertThrowsError(try CloudKitCache(fileURL: url, backend: backend)) { XCTAssertEqual($0 as? CacheError, .insecureFile) }
+        XCTAssertThrowsError(try CloudKitStash(fileURL: url, backend: backend)) { XCTAssertEqual($0 as? CacheError, .insecureFile) }
         chmod(url.path, 0o600)
-        XCTAssertThrowsError(try CloudKitCache(fileURL: url, backend: backend)) { XCTAssertEqual($0 as? CacheError, .incompatibleStore) }
+        XCTAssertThrowsError(try CloudKitStash(fileURL: url, backend: backend)) { XCTAssertEqual($0 as? CacheError, .incompatibleStore) }
         XCTAssertEqual(try Data(contentsOf: url), header)
     }
 

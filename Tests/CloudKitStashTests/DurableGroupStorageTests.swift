@@ -3,7 +3,7 @@ import CSQLite
 import Darwin
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 /// Entirely local fixture. No CloudKit backend or network in this suite.
 final class DurableGroupStorageTests: XCTestCase {
@@ -18,7 +18,7 @@ final class DurableGroupStorageTests: XCTestCase {
         .init(draft:.init(snapshot:row),expectation:expectation,confirmedAbsent:absent)
     }
     private func path() throws -> URL {
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheGroupSynthetic-\(UUID())")
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashGroupSynthetic-\(UUID())")
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         addTeardownBlock {try FileManager.default.removeItem(at:dir)}
         return dir.appendingPathComponent("cache.sqlite")

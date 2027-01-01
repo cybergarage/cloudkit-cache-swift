@@ -21,7 +21,7 @@ public extension CloudAtomicWriteBackend {
     /// An injected backend may implement this typed boundary with its own
     /// genuine authoritative metadata, as with the singleton save transport.
     func commitGroup(saving: [RecordSaveRequest], scope: CacheScope) async throws -> AtomicGroupCommitResult {
-        guard (2...CloudKitCache.maximumBatch).contains(saving.count),
+        guard (2...CloudKitStash.maximumBatch).contains(saving.count),
               Set(saving.map(\.draft.id)).count == saving.count else { throw CacheError.invalidRecord }
         for request in saving { try request.draft.validate(in:scope) }
         do {

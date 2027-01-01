@@ -159,7 +159,7 @@ struct OutboxEntry: Codable, Equatable {
                   snapshot.changeTag != nil else { throw CacheError.corruptedStore }
         case .confirmedAbsent: break
         }
-        guard (0...CloudKitCache.maximumSendAttempts).contains(head.attempts),
+        guard (0...CloudKitStash.maximumSendAttempts).contains(head.attempts),
               head.state != .queued || head.attempts == 0 else { throw CacheError.corruptedStore }
     }
 }
@@ -248,8 +248,8 @@ struct DurableWriteGroup: Codable, Equatable {
         }
     }
     func validate(in scope: CacheScope) throws {
-        guard (0...Self.maximumMergeAttempts).contains(mergeAttempts ?? 0), !members.isEmpty, members.count <= CloudKitCache.maximumBatch,
-              (0...CloudKitCache.maximumSendAttempts).contains(attempts),
+        guard (0...Self.maximumMergeAttempts).contains(mergeAttempts ?? 0), !members.isEmpty, members.count <= CloudKitStash.maximumBatch,
+              (0...CloudKitStash.maximumSendAttempts).contains(attempts),
               state != .queued || attempts == 0 else { throw CacheError.corruptedStore }
         var ids = Set<RecordID>(), revisions = Set<UUID>()
         for member in members {

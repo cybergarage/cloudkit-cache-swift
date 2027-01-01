@@ -2,7 +2,7 @@
 import CloudKit
 import Foundation
 import XCTest
-@testable import CloudKitCache
+@testable import CloudKitStash
 
 // The public protocol is compiler-checked against native CKDatabase and the facade.
 
@@ -54,14 +54,14 @@ final class DatabaseFacadeTests: XCTestCase {
         .init(id: .init(recordName: name, zoneName: scope.zoneName, zoneOwnerName: scope.zoneOwnerName),
               recordType: "Example", changeTag: "synthetic-base", fields: ["count": .integer(count)])
     }
-    private func make(_ seed: RecordSnapshot?, scope: CacheScope, mode: CloudKitCacheDatabaseMode) async throws ->
-        (CloudKitCacheDatabase, CloudKitCache, CacheSession, FacadeFixture) {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitCacheFacadeSynthetic-\(UUID().uuidString)")
+    private func make(_ seed: RecordSnapshot?, scope: CacheScope, mode: CloudKitStashDatabaseMode) async throws ->
+        (CloudKitStashDatabase, CloudKitStash, CacheSession, FacadeFixture) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("CloudKitStashFacadeSynthetic-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         addTeardownBlock { try FileManager.default.removeItem(at: dir) }
         let fixture = FacadeFixture(scope: scope)
         if let seed { await fixture.seed(seed) }
-        let cache = try CloudKitCache(fileURL: dir.appendingPathComponent("store.sqlite"), backend: fixture, writeMode: .enabled)
+        let cache = try CloudKitStash(fileURL: dir.appendingPathComponent("store.sqlite"), backend: fixture, writeMode: .enabled)
         let session = try await cache.activate(expected: scope)
         if let seed { _ = try await cache.refresh(id: seed.id, session: session) }
         return (.init(cache: cache, session: session, mode: mode), cache, session, fixture)

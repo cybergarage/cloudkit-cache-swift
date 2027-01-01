@@ -3,7 +3,7 @@ import CloudKit
 import Foundation
 
 /// Explicit semantic choice despite familiar SDK signature shapes.
-public enum CloudKitCacheDatabaseMode: Sendable {
+public enum CloudKitStashDatabaseMode: Sendable {
     /// Reads effective cached values; save returns durable local acceptance,
     /// not a server record. Returned CKRecords carry no server change tag.
     case localFirst
@@ -74,14 +74,14 @@ public enum DatabaseRecordStatus: Equatable, Sendable {
 
 /// Source-compatible async subset of CKDatabase for caller dependency
 /// injection. No subclassing/interception of the system CloudKit SDK.
-public actor CloudKitCacheDatabase {
+public actor CloudKitStashDatabase {
     public nonisolated let databaseScope: CKDatabase.Scope = .private
-    public nonisolated let mode: CloudKitCacheDatabaseMode
+    public nonisolated let mode: CloudKitStashDatabaseMode
     public nonisolated let readPolicy: CloudKitReadPolicy
     public nonisolated let writePolicy: CloudKitWritePolicy
     public nonisolated let atomicWriteBackGroups: AtomicWriteBackGroups
     private nonisolated let onlineAtomicOperations: OnlineAtomicOperations
-    private let cache: CloudKitCache
+    private let cache: CloudKitStash
     private let session: CacheSession
     private var closed = false
 
@@ -102,7 +102,7 @@ public actor CloudKitCacheDatabase {
     private var witnesses: [ObjectIdentifier: Witness] = [:]
     private let queryCursors = QueryCursorRegistry<CKQueryOperation.Cursor>()
 
-    public init(cache: CloudKitCache, session: CacheSession, mode: CloudKitCacheDatabaseMode) {
+    public init(cache: CloudKitStash, session: CacheSession, mode: CloudKitStashDatabaseMode) {
         self.cache = cache; self.session = session; self.mode = mode
         self.readPolicy = mode == .localFirst ? .cacheOnly : .remoteConfirmed
         self.writePolicy = mode == .localFirst ? .writeBack : .writeThrough
@@ -110,7 +110,7 @@ public actor CloudKitCacheDatabase {
         self.atomicWriteBackGroups = .disabled
     }
 
-    public init(cache: CloudKitCache, session: CacheSession, readPolicy: CloudKitReadPolicy = .cacheOnly,
+    public init(cache: CloudKitStash, session: CacheSession, readPolicy: CloudKitReadPolicy = .cacheOnly,
                 writePolicy: CloudKitWritePolicy, onlineAtomicOperations: OnlineAtomicOperations = .disabled,
                 atomicWriteBackGroups: AtomicWriteBackGroups = .disabled) {
         self.cache = cache; self.session = session; self.readPolicy = readPolicy
@@ -121,11 +121,11 @@ public actor CloudKitCacheDatabase {
         self.mode = writePolicy == .writeBack ? .localFirst : .remoteConfirmed
     }
 
-    public static func connect(cache: CloudKitCache, expectedScope: CacheScope,
+    public static func connect(cache: CloudKitStash, expectedScope: CacheScope,
                                readPolicy: CloudKitReadPolicy = .cacheOnly,
                                writePolicy: CloudKitWritePolicy,
                                onlineAtomicOperations: OnlineAtomicOperations = .disabled,
-                               atomicWriteBackGroups: AtomicWriteBackGroups = .disabled) async throws -> CloudKitCacheDatabase {
+                               atomicWriteBackGroups: AtomicWriteBackGroups = .disabled) async throws -> CloudKitStashDatabase {
         guard atomicWriteBackGroups == .disabled || writePolicy == .writeBack else { throw CacheError.notImplemented }
         if atomicWriteBackGroups == .enabled { try cache.requireAtomicWriteBackGroups() }
         let session = try await cache.activate(expected: expectedScope)
@@ -134,8 +134,8 @@ public actor CloudKitCacheDatabase {
                      atomicWriteBackGroups: atomicWriteBackGroups)
     }
 
-    public static func connect(cache: CloudKitCache, expectedScope: CacheScope,
-                               mode: CloudKitCacheDatabaseMode) async throws -> CloudKitCacheDatabase {
+    public static func connect(cache: CloudKitStash, expectedScope: CacheScope,
+                               mode: CloudKitStashDatabaseMode) async throws -> CloudKitStashDatabase {
         let session = try await cache.activate(expected: expectedScope)
         return .init(cache: cache, session: session, mode: mode)
     }
@@ -143,10 +143,10 @@ public actor CloudKitCacheDatabase {
     /// Explicit signed-environment and scope configuration remains mandatory.
     /// Choose a durable, sandbox-protected owner-only file for either mode.
     public static func connect(fileURL: URL, container: CKContainer, zoneID: CKRecordZone.ID,
-                               expectedScope: CacheScope, mode: CloudKitCacheDatabaseMode,
-                               verifiedEnvironment: @escaping @Sendable () throws -> CloudEnvironment) async throws -> CloudKitCacheDatabase {
+                               expectedScope: CacheScope, mode: CloudKitStashDatabaseMode,
+                               verifiedEnvironment: @escaping @Sendable () throws -> CloudEnvironment) async throws -> CloudKitStashDatabase {
         let backend = NativeCloudKitWriteBackend(container: container, zoneID: zoneID, verifiedEnvironment: verifiedEnvironment)
-        let cache = try CloudKitCache(fileURL: fileURL, backend: backend, writeMode: .enabled,
+        let cache = try CloudKitStash(fileURL: fileURL, backend: backend, writeMode: .enabled,
                                       exclusiveOwner: mode == .remoteConfirmed)
         return try await connect(cache: cache, expectedScope: expectedScope, mode: mode)
     }
@@ -155,10 +155,10 @@ public actor CloudKitCacheDatabase {
                                expectedScope: CacheScope, readPolicy: CloudKitReadPolicy = .cacheOnly,
                                writePolicy: CloudKitWritePolicy, onlineAtomicOperations: OnlineAtomicOperations = .disabled,
                                atomicWriteBackGroups: AtomicWriteBackGroups = .disabled,
-                               verifiedEnvironment: @escaping @Sendable () throws -> CloudEnvironment) async throws -> CloudKitCacheDatabase {
+                               verifiedEnvironment: @escaping @Sendable () throws -> CloudEnvironment) async throws -> CloudKitStashDatabase {
         guard atomicWriteBackGroups == .disabled || writePolicy == .writeBack else { throw CacheError.notImplemented }
         let backend = NativeCloudKitWriteBackend(container: container, zoneID: zoneID, verifiedEnvironment: verifiedEnvironment)
-        let cache = try CloudKitCache(fileURL: fileURL, backend: backend, writeMode: .enabled,
+        let cache = try CloudKitStash(fileURL: fileURL, backend: backend, writeMode: .enabled,
                             exclusiveOwner: writePolicy == .writeThrough || onlineAtomicOperations == .allowed || atomicWriteBackGroups == .enabled)
         return try await connect(cache: cache, expectedScope: expectedScope, readPolicy: readPolicy,
                                  writePolicy: writePolicy, onlineAtomicOperations: onlineAtomicOperations,
@@ -297,7 +297,7 @@ public actor CloudKitCacheDatabase {
             rememberReadOnly(response.values)
             return response
         }
-        guard ids.count <= CloudKitCache.maximumBatch else { throw CacheError.limitExceeded }
+        guard ids.count <= CloudKitStash.maximumBatch else { throw CacheError.limitExceeded }
         var distinct = Set<RecordID>()
         for id in ids {
             let record = RecordID(id)
@@ -362,7 +362,7 @@ public actor CloudKitCacheDatabase {
         try checkOpen();try Task.checkCancellation()
         guard writePolicy == .writeBack,atomicWriteBackGroups == .enabled else {throw CacheError.notImplemented}
         try cache.requireAtomicWriteBackGroups()
-        guard (2...CloudKitCache.maximumBatch).contains(records.count) else {throw CacheError.limitExceeded}
+        guard (2...CloudKitStash.maximumBatch).contains(records.count) else {throw CacheError.limitExceeded}
         let nativeIDs=Set(records.map(\.recordID))
         guard Set(conflictIntents.keys).isSubset(of:nativeIDs),unverifiedCreationIDs.isSubset(of:nativeIDs) else {throw CacheError.invalidRecord}
         var distinct=Set<RecordID>(),intents:[OnlineSaveIntent]=[],local:[CKRecord.ID:CKRecord]=[:]
@@ -489,8 +489,8 @@ public actor CloudKitCacheDatabase {
         }
         guard writePolicy == .writeThrough || onlineAtomicOperations == .allowed else { throw CacheError.notImplemented }
         try checkOpen()
-        guard recordsToSave.count <= CloudKitCache.maximumBatch,
-              recordIDsToDelete.count <= CloudKitCache.maximumBatch - recordsToSave.count else { throw CacheError.limitExceeded }
+        guard recordsToSave.count <= CloudKitStash.maximumBatch,
+              recordIDsToDelete.count <= CloudKitStash.maximumBatch - recordsToSave.count else { throw CacheError.limitExceeded }
         let intents = try recordsToSave.map { record in
             OnlineSaveIntent(draft: .init(snapshot: try RecordSnapshot(cloudKitRecord: record, completeness: .complete)),
                              expectation: try expectation(for: record))
@@ -530,14 +530,14 @@ public actor CloudKitCacheDatabase {
 
     /// Explicit inbound-only reconciliation for either write policy. In
     /// particular writeThrough never schedules or drains an outbox.
-    public func refreshZone(maxPages: Int = 4, pageLimit: Int = CloudKitCache.maximumBatch) async throws -> ZoneRefreshResult {
+    public func refreshZone(maxPages: Int = 4, pageLimit: Int = CloudKitStash.maximumBatch) async throws -> ZoneRefreshResult {
         try checkOpen()
         let result = try await cache.refreshZone(session: session, maxPages: maxPages, pageLimit: pageLimit)
         try await checkLease()
         return result
     }
 
-    public func synchronize(maxMutations: Int = 10, maxPages: Int = 4, pageLimit: Int = CloudKitCache.maximumBatch) async throws -> LocalSyncResult {
+    public func synchronize(maxMutations: Int = 10, maxPages: Int = 4, pageLimit: Int = CloudKitStash.maximumBatch) async throws -> LocalSyncResult {
         guard writePolicy == .writeBack else { throw CacheError.notImplemented }
         try checkOpen()
         return try await cache.synchronize(session: session, maxMutations: maxMutations, maxPages: maxPages, pageLimit: pageLimit)
