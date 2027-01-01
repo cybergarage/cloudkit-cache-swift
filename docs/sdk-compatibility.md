@@ -1,6 +1,44 @@
-# CloudKit-compatible async Swift database facade
+# CloudKit API compatibility
 
-CloudKitStashDatabase is a distinct actor/type, **not** a subclass of CKDatabase. Its methods use the Apple SDK's record and identifier types, argument labels and async result shapes where feasible. CloudKitDatabaseProtocol is an optional injection protocol to which native CKDatabase and the facade both conform. Exact declarations are compiler-checked against the SDK. The protocol uses explicit arguments; the concrete facade provides the SDK's default arguments. Replacing a variable with the facade does not imply full behavioral parity.
+`CKDatabase` and `CloudKitStashDatabase` both conform to
+[`CloudKitDatabaseProtocol`](../Sources/CloudKitStash/CloudKitDatabaseProtocol.swift).
+The compiler checks the method signatures against the Apple SDK. The protocol
+requires explicit arguments. The concrete types may provide defaults.
+
+**Compatibility covers call sites, not identical behavior.** The Stash actor is
+not a `CKDatabase` subclass. It verifies one private custom zone at a time.
+Code that requires a concrete `CKDatabase` must be adapted. Methods outside
+this protocol are not automatically available or forwarded.
+
+## Method coverage
+
+All 14 protocol signatures are listed below. **Supported** means implemented
+within the verified scope and [record model](cache-model.md). **Conditional**
+means a specific policy, argument or online capability is required.
+**Unsupported** means the signature exists but the Stash implementation
+throws `CacheError.notImplemented`. These limits do not apply to a native
+`CKDatabase` passed through the same protocol.
+
+| Async method | Status | Behavior in CloudKitStashDatabase |
+| --- | --- | --- |
+| `record(for:)` | Supported | Full record by ID. Choose a local read or a server-confirmed read. |
+| `records(for:desiredKeys:)` | Conditional | Up to 100 unique IDs. Pass nil for full records. Any non-nil projection, even an empty array, is online and read-only. |
+| `save(_: CKRecord)` | Conditional | Requires a write-capable store and a complete record with a verified base or confirmed absence. See [write policies](#independent-read-and-write-policies). |
+| `modifyRecords(saving:deleting:savePolicy:atomically:)` | Conditional | Nonempty, same-zone, atomic requests with `.ifServerRecordUnchanged` only. See [group and delete rules](#writes). |
+| `deleteRecord(withID:)` | Conditional | Online only, unconditional by ID. In write-back mode explicitly allow online atomic operations. |
+| `records(matching:inZoneWith:desiredKeys:resultsLimit:)` | Conditional | Online, read-only, up to 100 per page. Supply the exact zone ID; nil is unsupported. |
+| `records(continuingMatchFrom:desiredKeys:resultsLimit:)` | Conditional | Online only. Reuse a cursor issued for the same active session and projection. |
+| `recordZone(for:)` | Conditional | Online capability lookup for the configured zone only. |
+| `recordZoneChanges(inZoneWith:since:desiredKeys:resultsLimit:)` | Unsupported | Use [refreshZone()](synchronization.md) instead. Stash owns the checkpoint. |
+| `save(_: CKRecordZone)` | Unsupported | Manage zones with native CloudKit. |
+| `deleteRecordZone(withID:)` | Unsupported | Manage zones with native CloudKit. |
+| `subscription(for:)` | Unsupported | Read subscriptions with native CloudKit. |
+| `save(_: CKSubscription)` | Unsupported | Manage subscriptions with native CloudKit. |
+| `deleteSubscription(withID:)` | Unsupported | Manage subscriptions with native CloudKit. |
+
+A local save is not a server acknowledgement. Check `syncStatus(for:)` for
+pending writes. Queries, projections and zone capability checks always use
+the network, even with `.cacheOnly` selected for full record reads.
 
 ## Initialization and call sites
 
@@ -54,13 +92,13 @@ The example assumes a full existing cached record. A cache miss is unknown, not 
 | Method / options | writeBack | writeThrough |
 | --- | --- | --- |
 | save(_ record: CKRecord) | complete witnessed, durable single-value local acceptance | strict online conditional save, actual server result |
-| modifyRecords: one save / no delete / CAS / atomic true | same single-value local acceptance | one online request |
-| modifyRecords: multiple saves, no delete / CAS / atomic true | whole local acceptance with `atomicWriteBackGroups: .enabled`; otherwise online-confirmed only with `onlineAtomicOperations: .allowed` | online-confirmed, single native atomic operation |
-| modifyRecords: mixed save/delete or delete-only / CAS / atomic true | online-confirmed only with explicit `onlineAtomicOperations: .allowed`; no offline deletion | online-confirmed, single native atomic operation |
+| modifyRecords: one save / no delete / .ifServerRecordUnchanged / atomic true | same single-value local acceptance | one online request |
+| modifyRecords: multiple saves, no delete / .ifServerRecordUnchanged / atomic true | whole local acceptance with `atomicWriteBackGroups: .enabled`; otherwise online-confirmed only with `onlineAtomicOperations: .allowed` | online-confirmed, single native atomic operation |
+| modifyRecords: mixed save/delete or delete-only / .ifServerRecordUnchanged / atomic true | online-confirmed only with explicit `onlineAtomicOperations: .allowed`; no offline deletion | online-confirmed, single native atomic operation |
 | deleteRecord(withID:) | same online-only opt-in | online unconditional ID deletion |
 | empty request, other policies, atomically false | notImplemented before effects | notImplemented before effects |
 | cross-zone, duplicate/overlapping IDs, unsupported values, limits | validation error before mutation | validation error before mutation |
-| zone/subscription administration, raw zone changes, unsupported SDK methods | notImplemented; no implicit native bypass | same |
+| zone/subscription administration and raw zone changes | notImplemented; no implicit native bypass | same |
 
 All modes use the exact private database/zone scope. Read-only injected cache rejects writes. Account/container status and system notifications remain original SDK APIs; no interception. [Issue #9](https://github.com/cybergarage/cloudkit-stash/issues/9) describes the design. Query/projection/capability read is now a distinct online read-only exception to cacheOnly; zone/subscription administration and independent raw zone token traversal remain unimplemented.
 

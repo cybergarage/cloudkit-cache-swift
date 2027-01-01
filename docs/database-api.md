@@ -1,8 +1,20 @@
 # Database API
 
-## Familiar CloudKit SDK methods
+Start with the [CloudKit API compatibility matrix](sdk-compatibility.md#method-coverage)
+to check each method before replacing a native database at a call site.
 
-CloudKitStashDatabase exposes a source-compatible async subset of CKDatabase using CKRecord, CKRecord.ID and native argument/result types. Choose independent readPolicy (.cacheOnly or .remoteConfirmed) and writePolicy (.writeBack or .writeThrough) at construction. Write-back returns durable local acceptance with observable pending state; write-through waits for the actual server result. Same-zone atomic multiple saves/deletes are online only, never queued or split, and require an exclusive cache owner. In write-back mode these online-only operations require explicit onlineAtomicOperations: .allowed. Record deletion is unconditional by record ID, not conditional on a change tag. Unsupported options and methods throw CacheError.notImplemented before side effects; no fabricated cursor or implicit native bypass. See the [SDK compatibility matrix and sample](sdk-compatibility.md).
+## Choose the write behavior
+
+- **Wait for CloudKit:** use `.writeThrough` for a confirmed server result.
+- **Accept edits locally:** use `.writeBack` and observe `syncStatus(for:)`.
+  To queue a save-only group, also enable `atomicWriteBackGroups: .enabled`.
+  Without that option, multiple saves require an online atomic operation.
+- **Delete records:** deletions always require an online operation, even when
+  combined with saves. Deletion is by record ID, not by change tag.
+
+In write-back mode, online atomic operations require
+`onlineAtomicOperations: .allowed`. The native atomic transport requires
+exclusive store ownership. See [write examples](writes.md).
 
 ## Native online searches and projections
 

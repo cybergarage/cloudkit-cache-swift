@@ -1,6 +1,6 @@
 # Cache model and limits
 
-This is an initial implementation under development, not a released version. CloudKit remains authoritative. No CloudKit schema creation, offline hard delete, cross-zone writes, background task guarantee or app-owned data migration is performed. Explicit online same-zone atomic writes/deletes use the native API. The opt-in durable outbox accepts conditional single-record saves and explicitly enabled same-zone save-only groups through the same in-app coordinator.
+CloudKit remains authoritative. No CloudKit schema creation, offline hard delete, cross-zone writes, background task guarantee or app-owned data migration is performed. Explicit online same-zone atomic writes/deletes use the native API. The opt-in durable outbox accepts conditional single-record saves and explicitly enabled same-zone save-only groups through the same in-app coordinator.
 
 ## Scope and record guarantees
 

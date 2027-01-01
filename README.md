@@ -1,11 +1,28 @@
 # CloudKitStash
 
-CloudKitStash keeps a persistent SQLite cache of records from a private CloudKit
-zone. Read a previously fetched record without a network round trip, refresh
-one record, or sync changes across the zone. CloudKit remains the source of truth.
+**Use familiar CloudKit calls with a persistent SQLite cache.** CloudKitStash
+supports a [subset of the async `CKDatabase` API](docs/sdk-compatibility.md)
+for one verified custom zone in a private CloudKit database. Keep using
+`CKRecord`, `CKRecord.ID` and the same method labels in your app.
 
-Reads are the default. If your app needs offline editing, opt in to a durable
-outbox for conditional saves. A queued edit is not a confirmed server write.
+```swift
+import CloudKit
+import CloudKitStash
+
+// Pass either a CKDatabase or a configured CloudKitStashDatabase.
+func loadRecord(_ id: CKRecord.ID, from db: any CloudKitDatabaseProtocol) async throws -> CKRecord {
+    try await db.record(for: id)
+}
+```
+
+| CloudKit API | What CloudKitStash supports |
+| --- | --- |
+| Record reads | Read by ID from the cache or CloudKit. A cache miss does not prove deletion. |
+| Saves | With `.writeBack`, success means saved locally. With `.writeThrough`, it means confirmed by CloudKit. |
+| Queries and deletes | Online only. Queries require an explicit zone. Deletes are never queued. |
+| Zone changes and administration | Use `refreshZone()` for cached changes. Use native CloudKit to manage zones and subscriptions. |
+
+**[Full compatibility matrix →](docs/sdk-compatibility.md#method-coverage)** · [Configure the database](docs/sdk-compatibility.md#initialization-and-call-sites) · [Run the offline example](docs/getting-started.md)
 
 **Requirements:** Swift 6.0 or later, iOS 17+ or macOS 14+. No third-party runtime dependencies.
 
@@ -24,7 +41,7 @@ and product to the corresponding arrays in your manifest:
 .product(name: "CloudKitStash", package: "cloudkit-stash")
 ```
 
-## Read a record
+## Refresh a record with the lower-level cache
 
 Use a dedicated, protected directory for the database. Verify the account
 and zone before displaying cached data. Given a configured backend, a verified
